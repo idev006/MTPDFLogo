@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -42,6 +43,7 @@ from mtpdflogo.infrastructure.openrouter_client import (
     OpenRouterError,
 )
 from mtpdflogo.presentation.background_task import run_in_background
+from mtpdflogo.presentation.wheel_guard import WheelGuard
 
 _MAX_LISTED_PAGES = 12
 _MODES = (
@@ -180,6 +182,10 @@ class AiSettingsDialog(NetworkDialog):
         self.buttons.accepted.connect(self._save)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
+        # An earlier "connected" message says nothing about a newly typed key or model.
+        self.api_key.textChanged.connect(lambda _text: self.status.clear())
+        self.model.editTextChanged.connect(lambda _text: self.status.clear())
+        self._wheel_guard = WheelGuard(self)
         self._has_key = self._read_key() != ""
         self._refresh()
         self._show_price()
@@ -267,6 +273,15 @@ class AiSettingsDialog(NetworkDialog):
         self._start(work, lambda _result: self.status.setText("เชื่อมต่อได้ โมเดลนี้พร้อมใช้"))
 
     def _delete_key(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "ลบ API key?",
+            "ลบ key ออกจากไฟล์ .env ทันที กดยกเลิกหน้าต่างนี้ภายหลังจะไม่ได้ key คืน",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         try:
             secret_store.delete_api_key()
         except (OSError, UnicodeDecodeError) as error:
@@ -290,11 +305,20 @@ class AiSettingsDialog(NetworkDialog):
             if not self.model_id:
                 self.status.setText("เลือกโมเดลก่อนเลือก Use AI")
                 return
-        if key and self.ai_mode != "off":
+        if self.ai_mode != "off" and self.model_id and (
+            "/" not in self.model_id or (self._prices and self.model_id not in self._prices)
+        ):
+            self.status.setText("ไม่พบโมเดลชื่อนี้ — เลือกชื่อเต็มจากรายการ เช่น ผู้พัฒนา/รุ่น")
+            return
+        if key:
             try:
                 OpenRouterClient(key)
                 secret_store.save_api_key(key)
-            except (OSError, UnicodeDecodeError, OpenRouterError) as error:
+            except OpenRouterError as error:
+                if self.ai_mode != "off":  # A malformed key must not block turning AI off.
+                    self.status.setText(f"บันทึก API key ไม่สำเร็จ: {error}")
+                    return
+            except (OSError, UnicodeDecodeError) as error:
                 self.status.setText(f"บันทึก API key ไม่สำเร็จ: {error}")
                 return
         self.accept()

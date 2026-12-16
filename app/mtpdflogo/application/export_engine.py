@@ -25,6 +25,11 @@ from mtpdflogo.application.batch import (
 )
 from mtpdflogo.application.export_policy import settings_fingerprint
 from mtpdflogo.application.rule_pipeline import resolve_page_overlays
+from mtpdflogo.application.text_tokens import (
+    TextTokens,
+    tokens_for_jobs,
+    uses_running_number,
+)
 from mtpdflogo.domain.models import StampReport
 from mtpdflogo.domain.rules import RuleGroup
 from mtpdflogo.infrastructure.image_overlay_service import apply_image_overlays
@@ -68,6 +73,7 @@ def process_file_job(
     cancel_event: Any,
     progress_queue: Any,
     rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
+    tokens: TextTokens | None = None,
 ) -> StampReport:
     """Top-level worker function so it is safe for Windows spawn/PyInstaller."""
     processor = (
@@ -93,6 +99,7 @@ def process_file_job(
             progress_callback=lambda current, total: progress_queue.put(
                 (str(source), current, total)
             ),
+            tokens=tokens,
         )
     options = {
         "page_text_rule": page_text_rule,
@@ -100,6 +107,7 @@ def process_file_job(
         "progress_callback": lambda current, total: progress_queue.put(
             (str(source), current, total)
         ),
+        "tokens": tokens,
     }
     if rule_groups is not None:
         options["rule_groups"] = rule_groups
@@ -119,6 +127,7 @@ class ExportEngine:
         resume_enabled: bool = True,
         callbacks: ExportCallbacks | None = None,
         rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
+        tokens: dict[Path, TextTokens] | None = None,
     ) -> None:
         self.jobs = jobs
         self.specs = specs
@@ -131,6 +140,8 @@ class ExportEngine:
         self.settings_fingerprint = settings_fingerprint(
             specs, page_text_rule, rule_groups=rule_groups
         )
+        self.tokens = tokens or tokens_for_jobs(jobs)
+        self.numbered = uses_running_number(specs, rule_groups)
         self.cancel_event = threading.Event()
         self.process_cancel_event: Any | None = None
 
@@ -165,6 +176,7 @@ class ExportEngine:
                 and record.get("source_size") == source_stat.st_size
                 and record.get("source_mtime_ns") == source_stat.st_mtime_ns
                 and record.get("settings_fingerprint") == self.settings_fingerprint
+                and record.get("number") == self._number(source)
                 and destination.exists()
             ):
                 completed += 1
@@ -248,6 +260,7 @@ class ExportEngine:
                 self.process_cancel_event,
                 progress_queue,
                 self.rule_groups,
+                self.tokens[source],
             )
             futures[future] = (source, destination)
             return future
@@ -262,6 +275,7 @@ class ExportEngine:
                 for future in pending:
                     future.cancel()
             done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+            self._drain_progress_queue(progress_queue)  # Before the final status, not after.
             for future in done:
                 source, destination = futures[future]
                 completed, failures = self._handle_finished_future(
@@ -336,12 +350,18 @@ class ExportEngine:
                 "total_pages": report.total_pages,
                 "unstamped_pages": list(report.unstamped_pages),
             }
+            if self.numbered:
+                manifest[key]["number"] = self._number(source)
             save_manifest(self.manifest_path, manifest)
             self._emit_file_stamped(str(source), report)
             self._emit_file_progress(str(source), 1, 1)
             self._emit_file_updated(str(source), "Completed", 100)
         self._emit_progress(int((completed + failures) * 100 / total), source.name)
         return completed, failures
+
+    def _number(self, source: Path) -> int | None:
+        """The running number printed on this file, or None when none is used."""
+        return self.tokens[source].number if self.numbered else None
 
     def _emit_progress(self, percent: int, name: str) -> None:
         if self.callbacks.progress is not None:

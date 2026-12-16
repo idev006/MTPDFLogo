@@ -19,6 +19,7 @@ def test_qt_export_worker_maps_engine_callbacks_to_signals(
             worker_count,
             resume_enabled,
             callbacks,
+            tokens,
         ) -> None:
             self.callbacks = callbacks
 

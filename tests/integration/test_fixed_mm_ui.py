@@ -73,14 +73,15 @@ def test_mm_conversion_drag_resize_roundtrip(window, qtbot, tmp_path):
 
 
 def test_text_and_logo_settings_remain_independent(window):
-    before = dict(window._overlays[0])
+    first = window._overlays[0]
     window._append_overlay(OverlayType.TEXT)
+    before = dict(first)
     window.position_mode.setCurrentIndex(window.position_mode.findData(PositionMode.FIXED_MM))
     window.x_mm.setValue(70)
     window.y_mm.setValue(100)
     window.font_size.setValue(48)
-    assert window._overlays[0] == before
-    assert window._to_specs()[1].x_mm == 70
+    assert window._overlays[1] == before
+    assert window._to_specs()[0].x_mm == 70
     assert len([g for g in window._scene.items() if isinstance(g, DraggablePixmapItem)]) == 2
 
 

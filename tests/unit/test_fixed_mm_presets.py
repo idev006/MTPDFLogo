@@ -39,6 +39,8 @@ def test_fixed_mm_round_trip(tmp_path: Path) -> None:
     assert tomllib.loads(path.read_text(encoding="utf-8"))["schema_version"] == 4
     loaded = load_overlay_preset(path)
     for key, value in overlay.items():
+        if key == "asset_path":
+            value = str(tmp_path / value)  # Relative paths start at the settings file.
         assert loaded[0][key] == value
     assert load_page_filter_options(path) == page_filter
     save_overlay_preset(path, loaded, page_filter)

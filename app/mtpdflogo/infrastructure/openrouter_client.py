@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from typing import Any
 BASE_URL = "https://openrouter.ai/api/v1"
 _MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 _MAX_OUTPUT_TOKENS = 8000
+_CONNECT_SECONDS = 10.0  # For each address of the server.
 
 _STATUS_MESSAGES = {
     400: "โมเดลนี้ไม่รับคำขอแบบที่โปรแกรมใช้ ลองเลือกโมเดลอื่น",
@@ -54,6 +56,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _connect(
+    address: tuple[str, int], timeout: float, source_address: Any = None
+) -> socket.socket:
+    """Connect over IPv4 first.
+
+    Windows waits 21 seconds for each IPv6 address when the network only pretends to have IPv6.
+    """
+    host, port = address
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    found.sort(key=lambda entry: entry[0] != socket.AF_INET)
+    failure: OSError = OSError(f"ไม่พบที่อยู่ของ {host}")
+    for *_, target in found:
+        try:
+            connection = socket.create_connection(
+                target[:2], min(timeout, _CONNECT_SECONDS), source_address
+            )
+        except OSError as error:
+            failure = error
+            continue
+        connection.settimeout(timeout)
+        return connection
+    raise failure
+
+
+class _QuickHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect
+
+
+class _QuickHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_QuickHTTPSConnection, req, context=self._context)
+
+
 class OpenRouterClient:
     def __init__(self, api_key: str = "", *, base_url: str = BASE_URL, timeout: float = 90) -> None:
         self._api_key = api_key.strip()
@@ -61,7 +98,7 @@ class OpenRouterClient:
             raise OpenRouterError("API key มีช่องว่างหรืออักขระที่ไม่ถูกต้อง")
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
-        self._opener = urllib.request.build_opener(_NoRedirect)
+        self._opener = urllib.request.build_opener(_NoRedirect, _QuickHTTPSHandler)
 
     def list_models(self) -> list[ModelInfo]:
         """Return text models able to answer in a fixed structure. Sends no API key."""

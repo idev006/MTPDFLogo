@@ -193,3 +193,21 @@ def test_sending_words_is_off_until_allowed_in_settings(window: MainWindow, monk
     _accept(monkeypatch, shown)
     window.near_words_button.click()
     assert shown[0].ai_button.isEnabled()
+
+
+def test_header_never_claims_ready_while_start_is_blocked(
+    window: MainWindow, tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "out").mkdir()
+    window._delete_selected()
+    window.batch_output_folder.setText(str(tmp_path / "out"))
+    window._batch_output_text_changed()
+    assert not window.start_batch_action.isEnabled()
+    assert window.pipeline_summary.text() == "รอตั้ง Text/Logo"
+    window._append_overlay(OverlayType.TEXT)
+    assert window.pipeline_summary.text() == "พร้อมเริ่ม Batch"
+    window.page_filter_enabled.setChecked(True)
+    assert "ใส่คำ" in window.pipeline_summary.text()
+    window.page_filter_keyword.setText("Somprasong")
+    assert window.start_batch_action.isEnabled()
+    assert window.pipeline_summary.text() == "พร้อมเริ่ม Batch"

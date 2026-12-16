@@ -1,5 +1,7 @@
 """Native progress painting without allocating a widget for every queue row."""
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -8,6 +10,22 @@ from PySide6.QtWidgets import (
     QStyleOptionProgressBar,
     QStyleOptionViewItem,
 )
+
+from mtpdflogo.application.queue_state import status_message
+
+
+class FileNameDelegate(QStyledItemDelegate):
+    """Show only the file name of a stored path; the tooltip keeps the full path."""
+
+    def displayText(self, value, _locale):  # noqa: N802 - Qt API
+        return Path(str(value)).name
+
+
+class StatusDelegate(QStyledItemDelegate):
+    """Show the stored English status in the language of the rest of the window."""
+
+    def displayText(self, value, _locale):  # noqa: N802 - Qt API
+        return status_message(str(value))
 
 
 class ProgressDelegate(QStyledItemDelegate):

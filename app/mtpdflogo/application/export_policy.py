@@ -20,6 +20,11 @@ from mtpdflogo.application.physical_preflight import (
     validate_rule_physical_source,
 )
 from mtpdflogo.application.rule_pipeline import blocking_rule_issues
+from mtpdflogo.application.text_tokens import (
+    TextTokens,
+    tokens_for_jobs,
+    uses_running_number,
+)
 from mtpdflogo.domain.rules import RuleGroup
 from mtpdflogo.infrastructure.pdf.overlay_service import PageTextRule, PdfOverlaySpec
 
@@ -78,6 +83,7 @@ def preflight_batch_export(
     overwrite: bool,
     resume_enabled: bool,
     rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
+    tokens: dict[Path, TextTokens] | None = None,
 ) -> BatchPreflightResult:
     """Validate an export request before the UI starts any worker threads."""
     if not jobs:
@@ -121,12 +127,13 @@ def preflight_batch_export(
             "Output Folder เขียนไม่ได้",
             f"ไม่สามารถเขียนไฟล์ทดสอบใน Output Folder ได้:\n{write_error}",
         )
+    tokens = tokens or tokens_for_jobs(jobs)
     try:
         for source, _ in jobs:
             if rule_groups is not None:
-                validate_rule_physical_source(source, rule_groups)
+                validate_rule_physical_source(source, rule_groups, tokens[source])
             else:
-                validate_physical_source(source, specs, page_text_rule)
+                validate_physical_source(source, specs, page_text_rule, tokens[source])
     except (ValueError, OSError, RuntimeError) as error:
         return BatchPreflightResult(False, "ตรวจสอบพิกัดมิลลิเมตรไม่ผ่าน", str(error))
     current_settings_fingerprint = settings_fingerprint(
@@ -139,6 +146,10 @@ def preflight_batch_export(
         current_settings_fingerprint,
         overwrite=overwrite,
         resume_enabled=resume_enabled,
+        numbers=(
+            {source: value.number for source, value in tokens.items()}
+            if uses_running_number(specs, rule_groups) else None
+        ),
     )
     if output_conflicts:
         return BatchPreflightResult(
@@ -175,8 +186,8 @@ def settings_fingerprint(
                 "width_mm": spec.width_mm,
                 "anchor_mode": spec.anchor_mode,
                 "text": spec.text,
-                "asset_path": str(spec.asset_path) if spec.asset_path else None,
-                "asset_stat": file_fingerprint(spec.asset_path),
+                "asset_path": None,  # Kept so finished text-only jobs still match.
+                "asset_stat": content_fingerprint(spec.asset_path),
                 "font_size": spec.font_size,
                 "font_path": str(spec.font_path) if spec.font_path else None,
                 "font_stat": file_fingerprint(spec.font_path),
@@ -188,7 +199,7 @@ def settings_fingerprint(
                 "enabled": spec.enabled,
                 "z_index": spec.z_index,
             }
-            for spec in specs
+            for spec in sorted(specs, key=lambda spec: spec.z_index)
         ],
         "page_text_rule": (
             {
@@ -252,7 +263,10 @@ def _rule_groups_payload(
                             for condition in branch.conditions
                         ],
                         "overlays": [
-                            _rule_overlay_payload(overlay) for overlay in branch.overlays
+                            _rule_overlay_payload(overlay)
+                            for overlay in sorted(
+                                branch.overlays, key=lambda overlay: overlay.z_index
+                            )
                         ],
                     }
                     for branch in group.branches
@@ -276,8 +290,8 @@ def _rule_overlay_payload(overlay: object) -> object:
         "width_mm": overlay.width_mm,
         "anchor_mode": overlay.anchor_mode,
         "text": overlay.text,
-        "asset_path": str(overlay.asset_path) if overlay.asset_path else None,
-        "asset_stat": file_fingerprint(overlay.asset_path),
+        "asset_path": None,
+        "asset_stat": content_fingerprint(overlay.asset_path),
         "font_size": overlay.font_size,
         "font_path": str(overlay.font_path) if overlay.font_path else None,
         "font_stat": file_fingerprint(overlay.font_path),
@@ -289,6 +303,16 @@ def _rule_overlay_payload(overlay: object) -> object:
         "enabled": overlay.enabled,
         "z_index": overlay.z_index,
     }
+
+
+def content_fingerprint(path: Path | None) -> str | None:
+    """Identify a logo by its picture, because saving the settings stores a copy of it."""
+    if path is None:
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def file_fingerprint(path: Path | None) -> dict[str, int] | None:
@@ -306,8 +330,12 @@ def is_resume_match(
     destination: Path,
     manifest: dict[str, dict[str, str | int]],
     current_settings_fingerprint: str,
+    number: int | None = None,
 ) -> bool:
-    """Return True when an existing output can be safely treated as already done."""
+    """Return True when an existing output can be safely treated as already done.
+
+    ``number`` is the running number printed on this file, or None when none is used.
+    """
     try:
         source_stat = source.stat()
     except OSError:
@@ -318,6 +346,7 @@ def is_resume_match(
         and record.get("source_size") == source_stat.st_size
         and record.get("source_mtime_ns") == source_stat.st_mtime_ns
         and record.get("settings_fingerprint") == current_settings_fingerprint
+        and record.get("number") == number
     )
 
 
@@ -328,6 +357,7 @@ def output_conflict_issues(
     *,
     overwrite: bool,
     resume_enabled: bool,
+    numbers: dict[Path, int] | None = None,
 ) -> list[str]:
     """List existing outputs that must block export before any write starts."""
     if overwrite:
@@ -342,6 +372,7 @@ def output_conflict_issues(
             destination,
             manifest,
             current_settings_fingerprint,
+            numbers[source] if numbers else None,
         ):
             continue
         issues.append(str(destination))

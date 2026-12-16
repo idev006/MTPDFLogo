@@ -35,7 +35,7 @@ def test_preferences_default_open_output_folder_is_off() -> None:
 
 def test_remember_settings_file_keeps_recent_unique_and_limited(tmp_path: Path) -> None:
     preferences = UserPreferences()
-    files = [tmp_path / f"preset-{index}.toml" for index in range(7)]
+    files = [tmp_path / f"preset-{index}.toml" for index in range(12)]
 
     for path in files:
         preferences.remember_settings_file(path)
@@ -43,8 +43,8 @@ def test_remember_settings_file_keeps_recent_unique_and_limited(tmp_path: Path) 
 
     assert preferences.settings_folder == files[3].resolve().parent
     assert preferences.recent_settings_files[0] == files[3].resolve()
-    assert len(preferences.recent_settings_files) == 5
-    assert len(set(preferences.recent_settings_files)) == 5
+    assert len(preferences.recent_settings_files) == 10
+    assert len(set(preferences.recent_settings_files)) == 10
 
 
 def test_ai_preferences_default_off_and_round_trip(tmp_path: Path) -> None:

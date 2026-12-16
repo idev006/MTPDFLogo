@@ -52,6 +52,7 @@ def test_process_file_job_routes_pdf_processor(monkeypatch, tmp_path: Path) -> N
         page_text_rule,
         cancel_check,
         progress_callback,
+        tokens,
     ) -> None:
         calls.append((source_path, destination_path, page_text_rule))
         assert specs == [_text_spec()]
@@ -81,6 +82,7 @@ def test_process_file_job_routes_image_processor(monkeypatch, tmp_path: Path) ->
         *,
         cancel_check,
         progress_callback,
+        tokens,
     ) -> None:
         calls.append((source_path, destination_path))
         assert specs == [_text_spec()]

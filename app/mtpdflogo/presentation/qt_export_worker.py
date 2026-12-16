@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 
 from mtpdflogo.application.export_engine import ExportCallbacks, ExportEngine
+from mtpdflogo.application.text_tokens import TextTokens
 from mtpdflogo.domain.rules import RuleGroup
 from mtpdflogo.infrastructure.pdf.overlay_service import PageTextRule, PdfOverlaySpec
 
@@ -29,6 +30,7 @@ class ExportWorker(QObject):
         worker_count: int,
         resume_enabled: bool = True,
         rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
+        tokens: dict[Path, TextTokens] | None = None,
     ) -> None:
         super().__init__()
         options = {
@@ -49,6 +51,7 @@ class ExportWorker(QObject):
             manifest_path,
             worker_count,
             resume_enabled,
+            tokens=tokens,
             **options,
         )
 

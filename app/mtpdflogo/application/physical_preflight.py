@@ -7,6 +7,7 @@ from PIL import Image, ImageOps
 
 from mtpdflogo.application.positioning import resolve_overlay_top_left
 from mtpdflogo.application.rule_pipeline import resolve_page_overlays
+from mtpdflogo.application.text_tokens import TextTokens
 from mtpdflogo.domain.models import OverlayType, PositionMode
 from mtpdflogo.domain.rules import RuleGroup, RuleScope
 from mtpdflogo.infrastructure.pdf.overlay_service import (
@@ -18,6 +19,7 @@ from mtpdflogo.infrastructure.pdf.overlay_service import (
 
 def validate_physical_source(
     source: Path, specs: list[PdfOverlaySpec], rule: PageTextRule | None,
+    tokens: TextTokens | None = None,
 ) -> None:
     active = [s for s in specs if s.enabled and s.position_mode is PositionMode.FIXED_MM
               and (s.overlay_type is not OverlayType.TEXT or s.text)]
@@ -25,8 +27,8 @@ def validate_physical_source(
         return
     cache = {}
 
-    def check(width: float, height: float, units: float, page: int) -> None:
-        for spec in active:
+    def check(width: float, height: float, units: float, page: int, pages: int) -> None:
+        for spec in tokens.fill_specs(active, page, pages) if tokens else active:
             key = (spec, width, units)
             if key not in cache:
                 _, w, h = render_physical_layer(spec, width, units)
@@ -50,16 +52,17 @@ def validate_physical_source(
                     or not rule.matches(page.get_text())
                 ):
                     continue
-                check(page.rect.width, page.rect.height, 72 / 25.4, number)
+                check(page.rect.width, page.rect.height, 72 / 25.4, number, document.page_count)
     else:
         with Image.open(source) as image:
             image = ImageOps.exif_transpose(image)
-            check(image.width, image.height, 96 / 25.4, 1)
+            check(image.width, image.height, 96 / 25.4, 1, 1)
 
 
 def validate_rule_physical_source(
     source: Path,
     groups: list[RuleGroup] | tuple[RuleGroup, ...],
+    tokens: TextTokens | None = None,
 ) -> None:
     """Validate only physical layers selected by rules on each actual page."""
     cache: dict[tuple[PdfOverlaySpec, float, float], tuple[float, float]] = {}
@@ -70,7 +73,10 @@ def validate_rule_physical_source(
         height: float,
         units: float,
         page_number: int,
+        page_count: int,
     ) -> None:
+        if tokens is not None:
+            specs = tokens.fill_specs(specs, page_number, page_count)
         for spec in specs:
             if (
                 not spec.enabled
@@ -123,7 +129,10 @@ def validate_rule_physical_source(
                     document_text=document_text,
                     page_count=document.page_count,
                 )
-                check(selected, page.rect.width, page.rect.height, 72 / 25.4, page_number)
+                check(
+                    selected, page.rect.width, page.rect.height, 72 / 25.4,
+                    page_number, document.page_count,
+                )
     else:
         selected, _matches = resolve_page_overlays(
             groups,
@@ -134,4 +143,4 @@ def validate_rule_physical_source(
         )
         with Image.open(source) as image:
             image = ImageOps.exif_transpose(image)
-            check(selected, image.width, image.height, 96 / 25.4, 1)
+            check(selected, image.width, image.height, 96 / 25.4, 1, 1)

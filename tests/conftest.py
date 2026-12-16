@@ -40,6 +40,14 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_unsaved_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A window closed at the end of a test must not wait for an answer."""
+    from mtpdflogo.presentation.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_ask_unsaved", lambda _self: "discard")
+
+
+@pytest.fixture(autouse=True)
 def isolated_api_key(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     """Keep tests away from the real .env and environment key."""
     from mtpdflogo.infrastructure import secret_store

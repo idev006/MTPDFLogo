@@ -1,9 +1,11 @@
 import json
+import socket
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+from mtpdflogo.infrastructure import openrouter_client
 from mtpdflogo.infrastructure.openrouter_client import OpenRouterClient, OpenRouterError
 
 KEY = "test-key"
@@ -123,3 +125,34 @@ def test_unreachable_server_and_bad_keys() -> None:
         OpenRouterClient().check_key()
     with pytest.raises(OpenRouterError, match="อักขระ"):
         OpenRouterClient("a\nb")
+
+
+def test_connection_tries_ipv4_before_a_dead_ipv6(monkeypatch) -> None:
+    six = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0))
+    four = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+    tried: list[str] = []
+    dead = {"192.0.2.1"}
+
+    class Connection:
+        timeout: float | None = None
+
+        def settimeout(self, value: float) -> None:
+            self.timeout = value
+
+    def connect(address, timeout, source_address=None):
+        tried.append(address[0])
+        assert timeout <= 10
+        if address[0] in dead:
+            raise TimeoutError
+        return Connection()
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: [six, four])
+    monkeypatch.setattr(socket, "create_connection", connect)
+
+    assert openrouter_client._connect(("example.test", 443), 90).timeout == 90
+    assert tried == ["192.0.2.1", "2001:db8::1"]  # IPv6 still works where it is the only way.
+
+    dead.clear()
+    tried.clear()
+    openrouter_client._connect(("example.test", 443), 90)
+    assert tried == ["192.0.2.1"]

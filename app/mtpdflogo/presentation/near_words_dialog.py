@@ -73,6 +73,8 @@ class NearWordsDialog(NetworkDialog):
         )
         self.table.setColumnHidden(_AI_COLUMN, True)
         self.table.verticalHeader().hide()
+        self.table.setTabKeyNavigation(False)  # Let Tab reach the buttons.
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         for row, word in enumerate(words):
@@ -160,7 +162,7 @@ class NearWordsDialog(NetworkDialog):
         box.setText(f"จะส่ง {len(words) + 1} คำนี้ไปที่ OpenRouter ({model})")
         box.setInformativeText(f"คำค้น: {self._keyword}\nคำใกล้เคียง: {', '.join(words)}")
         send = box.addButton("ส่ง", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("ยกเลิก", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(box.addButton("ยกเลิก", QMessageBox.ButtonRole.RejectRole))
         box.exec()
         return box.clickedButton() is send
 
@@ -172,6 +174,11 @@ class NearWordsDialog(NetworkDialog):
                 item.setText(judgement.text)
                 item.setToolTip(f"<p>{escape(judgement.text)}</p>")
         self.table.setColumnHidden(_AI_COLUMN, False)
+        # Leave room for the surrounding text; the tooltip holds the full reason.
+        self.table.horizontalHeader().setSectionResizeMode(
+            _AI_COLUMN, QHeaderView.ResizeMode.Interactive
+        )
+        self.table.setColumnWidth(_AI_COLUMN, 200)
         self.status.setText("AI อาจตัดสินผิด ดูข้อความรอบ ๆ แล้วติ๊กเอง")
 
     def _update_effect(self) -> None:

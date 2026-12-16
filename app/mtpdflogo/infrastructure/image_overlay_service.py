@@ -9,12 +9,15 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from mtpdflogo.application.positioning import resolve_overlay_top_left
+from mtpdflogo.application.text_tokens import TextTokens
 from mtpdflogo.domain.models import OverlayType, PositionMode, StampReport
 from mtpdflogo.infrastructure.pdf.overlay_service import (
     PdfOverlaySpec,
     _requires_explicit_font,
     render_physical_layer,
 )
+
+TEXT_RASTER_SCALE = 3
 
 
 def apply_image_overlays(
@@ -23,6 +26,7 @@ def apply_image_overlays(
     overlays: list[PdfOverlaySpec],
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    tokens: TextTokens | None = None,
 ) -> StampReport:
     """Create one watermarked image; the report treats the image as one page."""
     if source.resolve() == destination.resolve():
@@ -31,6 +35,8 @@ def apply_image_overlays(
         raise RuntimeError("batch cancelled")
     destination.parent.mkdir(parents=True, exist_ok=True)
     active = sorted((item for item in overlays if item.enabled), key=lambda item: item.z_index)
+    if tokens is not None:
+        active = tokens.fill_specs(active, 1, 1)
     with Image.open(source) as source_image:
         base = ImageOps.exif_transpose(source_image).convert("RGBA")
         stamped = False
@@ -54,10 +60,9 @@ def apply_image_overlays(
     return StampReport(1, () if stamped else (1,))
 
 
-def _apply_text(base: Image.Image, spec: PdfOverlaySpec) -> None:
-    if not spec.text:
-        return
-    scale = 3
+def render_image_text(spec: PdfOverlaySpec) -> Image.Image:
+    """Unrotated text at TEXT_RASTER_SCALE times its final size, shared with the preview."""
+    scale = TEXT_RASTER_SCALE
     font_size = max(1, round(spec.font_size * scale))
     if _requires_explicit_font(spec.text) and (
         spec.font_path is None or not spec.font_path.exists()
@@ -85,6 +90,14 @@ def _apply_text(base: Image.Image, spec: PdfOverlaySpec) -> None:
         font=font,
         fill=(*color, round(255 * spec.opacity)),
     )
+    return text_layer
+
+
+def _apply_text(base: Image.Image, spec: PdfOverlaySpec) -> None:
+    if not spec.text:
+        return
+    scale = TEXT_RASTER_SCALE
+    text_layer = render_image_text(spec)
     if spec.rotation % 360:
         text_layer = text_layer.rotate(
             -spec.rotation,

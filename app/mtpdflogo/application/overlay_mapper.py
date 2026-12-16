@@ -21,6 +21,24 @@ _MAX_REGEX_PATTERN_LENGTH = 500
 _NESTED_QUANTIFIER_PATTERN = re.compile(r"\([^)]*[+*][^)]*\)\s*[+*{]")
 
 
+def front_first(*stacks: list[dict[str, Any]]) -> None:
+    """Order each stack of layers for its list, whose first row is drawn in front.
+
+    Layers of different rule groups are drawn together, so the saved numbers stay
+    as they are unless two layers of one stack share a number.
+    """
+
+    def depth(item: dict[str, Any]) -> int:
+        return int(item.get("z_index", 0))
+
+    if any(len({depth(item) for item in stack}) < len(stack) for stack in stacks):
+        together = sorted((item for stack in stacks for item in stack), key=depth)
+        for index, item in enumerate(together):
+            item["z_index"] = index
+    for stack in stacks:
+        stack.sort(key=depth, reverse=True)
+
+
 def missing_logo_paths(overlays: list[dict[str, Any]]) -> list[str]:
     """Return missing logo asset issues for preflight display."""
     missing: list[str] = []

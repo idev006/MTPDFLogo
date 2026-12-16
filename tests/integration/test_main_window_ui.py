@@ -2,18 +2,21 @@ from pathlib import Path
 
 import fitz
 import pytest
+from mtpdflogo import __version__
 from mtpdflogo.application.export_policy import output_conflict_issues
 from mtpdflogo.application.positioning import point_to_percent
 from mtpdflogo.application.rule_pipeline import evaluate_rule_group
 from mtpdflogo.config import UserPreferences, save_preferences
 from mtpdflogo.config.overlay_preset import load_page_filter_options, save_overlay_preset
 from mtpdflogo.domain.models import OverlayType, Position, PositionMode
-from mtpdflogo.presentation.main_window import DraggableTextItem, MainWindow
+from mtpdflogo.presentation.main_window import DraggablePixmapItem, MainWindow
 from PIL import Image
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
+    QGraphicsPixmapItem,
     QGraphicsTextItem,
     QGroupBox,
     QMessageBox,
@@ -127,6 +130,8 @@ def test_about_dev_content_is_present_and_privacy_safe(qtbot) -> None:
     assert "Developer: Masteriii (MT)" in about
     assert "MTPDFLogo" in about
     assert "Privacy note" in about
+    assert f"เวอร์ชัน {__version__} · อัปเดต " in about
+    assert window.version_label.text() in about
     assert "@" not in about
 
 
@@ -212,7 +217,7 @@ def test_dragging_overlay_uses_current_preview_page_geometry(qtbot, tmp_path) ->
     window._load_pdf(source)
     window._append_overlay(OverlayType.TEXT)
     window.next_page_button.click()
-    dragged = QGraphicsTextItem("dragged")
+    dragged = QGraphicsPixmapItem(QPixmap(20, 20))
     dragged.setPos(115, 240)
 
     window._preview_item_dropped(window._overlays[0]["id"], dragged)
@@ -265,7 +270,7 @@ def test_batch_workspace_groups_controls_and_summary(qtbot) -> None:
     assert window.batch_output_folder.minimumWidth() >= 280
     assert window.queue_summary.text() == "ยังไม่มีไฟล์ใน queue"
     assert window.batch_progress.value() == 0
-    assert window.batch_progress.format() == "พร้อมเริ่มเมื่อข้อมูลครบ"
+    assert window.batch_progress.format() == "ยังไม่ได้เริ่ม"
     assert window.worker_count.value() >= 1
     assert window.open_output_folder_on_finish.text() == "เปิด Output เมื่อเสร็จ"
     assert window.page_filter_enabled.text() == "กรองหน้าด้วยคำค้นหรือช่วงหน้า"
@@ -279,9 +284,8 @@ def test_batch_workspace_groups_controls_and_summary(qtbot) -> None:
     assert window.page_filter_range_slider.lowerValue() == window.page_filter_min.value()
     assert window.page_filter_range_slider.upperValue() == window.page_filter_max.value()
     assert window.queue_table.horizontalHeaderItem(1).text() == "Input File"
-    assert window.queue_table.horizontalHeaderItem(2).text() == "Pages/Items"
+    assert window.queue_table.horizontalHeaderItem(2).text() == "หน้า"
     assert window.queue_table.horizontalHeaderItem(3).text() == "Output File"
-    assert window.queue_table.columnWidth(6) >= 200
 
 
 def test_settings_scroll_area_prevents_bottom_clipping(qtbot) -> None:
@@ -336,7 +340,7 @@ def test_results_survive_queue_clear_and_retry_only_failed(qtbot, tmp_path, monk
     assert window.results_table.rowCount() == 2
     assert window.results_table.item(1, 2).text() == "Unreadable PDF"
     started = []
-    monkeypatch.setattr(window, "_start_export", lambda jobs: started.extend(jobs))
+    monkeypatch.setattr(window, "_start_export", lambda jobs, *_: started.extend(jobs))
     window._retry_failed_results()
     assert started == [jobs[1]]
     assert window.queue_table.rowCount() == 1
@@ -365,8 +369,8 @@ def test_preview_file_switch_and_tabs_keep_overlay_settings(qtbot, tmp_path):
     assert window.text_input.text() == "Independent text"
     window._duplicate_overlay()
     window.text_input.setText("Copy")
-    assert window._overlays[0]["text"] == "Independent text"
-    assert window._overlays[1]["text"] == "Copy"
+    assert window._overlays[1]["text"] == "Independent text"
+    assert window._overlays[0]["text"] == "Copy"  # The copy is in front, so it is listed first.
     assert window._overlays[0]["id"] != window._overlays[1]["id"]
 
 
@@ -414,10 +418,10 @@ def test_mouse_corner_resize_updates_only_selected_item_and_export(
     qtbot.waitExposed(window)
     window._set_preview_zoom(1.25 if absolute else 0.75)
     qtbot.wait(30)
-    model = window._overlays[-1]
+    model = window._overlays[0]
     field = "font_size" if overlay_type is OverlayType.TEXT else "logo_size"
     before = model[field]
-    other_before = dict(window._overlays[0])
+    other_before = dict(window._overlays[1])
     handles = [item for item in window._scene.items()
                if isinstance(item, OverlayResizeHandle) and item.isVisible()]
     assert len(handles) == 1
@@ -432,7 +436,7 @@ def test_mouse_corner_resize_updates_only_selected_item_and_export(
     qtbot.mouseMove(window.preview.viewport(), end, delay=30)
     qtbot.mouseRelease(window.preview.viewport(), Qt.MouseButton.LeftButton, pos=end)
     qtbot.waitUntil(lambda: model[field] > before)
-    assert window._overlays[0] == other_before
+    assert window._overlays[1] == other_before
     assert model["position_mode"] is (PositionMode.ABSOLUTE if absolute else PositionMode.PRESET)
     assert model["rotation"] == 30
     control = window.font_size if overlay_type is OverlayType.TEXT else window.logo_size
@@ -440,7 +444,7 @@ def test_mouse_corner_resize_updates_only_selected_item_and_export(
     preset = tmp_path / "resized.toml"
     window._save_overlay_settings_to_file(preset)
     assert window._load_overlay_settings_file(preset)
-    assert window._overlays[-1][field] == model[field]
+    assert window._overlays[0][field] == model[field]
     output = tmp_path / "after.pdf"
     apply_overlays(source, output, window._to_specs())
     with fitz.open(baseline) as before_pdf, fitz.open(output) as after_pdf:
@@ -524,7 +528,7 @@ def test_empty_state_guides_first_time_user(qtbot) -> None:
         if isinstance(item, QGraphicsTextItem)
     )
 
-    assert "เลือก PDF/รูปภาพ เพื่อเริ่ม" in scene_text
+    assert "ลาก PDF/รูปภาพ หรือโฟลเดอร์มาวางที่นี่" in scene_text
     assert "+ Text หรือ + Logo" in window.selected_item_label.text()
     assert "ยังไม่มี overlay" in window.overlay_list.toolTip()
 
@@ -599,7 +603,7 @@ def test_clicking_preview_item_without_moving_keeps_preset_position(qtbot) -> No
     window = MainWindow()
     qtbot.addWidget(window)
     window._append_overlay(OverlayType.TEXT)
-    graphic = DraggableTextItem("dragged", window._overlays[0]["id"], window)
+    graphic = DraggablePixmapItem(QPixmap(20, 10), window._overlays[0]["id"], window)
     graphic.setPos(40, 40)
 
     assert window._overlays[0]["position_mode"] is PositionMode.PRESET
@@ -960,7 +964,7 @@ def test_batch_overall_progress_updates_from_worker_signal(qtbot) -> None:
     window._update_batch_progress(42, "input.pdf")
 
     assert window.batch_progress.value() == 42
-    assert window.batch_progress.format() == "42% — input.pdf"
+    assert window.batch_progress.format() == "42%"
     assert "42% — input.pdf" in window.statusBar().currentMessage()
 
 
@@ -1008,8 +1012,10 @@ def test_grid_progress_paints_real_numeric_data(qtbot, tmp_path):
     assert not window.queue_table.grab().isNull()  # Exercise native delegate painting.
     window._update_queue_file(str(source), "Completed", 100)
     assert progress.data(Qt.ItemDataRole.UserRole) == 100
-    window._update_queue_progress(str(source), 0, 0)
-    assert progress.data(Qt.ItemDataRole.UserRole) == 0
+    # Page progress that arrives late must not undo the final status.
+    window._update_queue_progress(str(source), 3, 8)
+    assert progress.data(Qt.ItemDataRole.UserRole) == 100
+    assert window.queue_table.item(0, 5).text() == "Completed"
 
 
 def test_two_real_export_rounds_restore_controls_without_clearing(qtbot, tmp_path, monkeypatch):
@@ -1399,13 +1405,14 @@ def test_batch_controls_are_ready_after_export_finished_without_clearing(
     qtbot.addWidget(window)
     window._append_overlay(OverlayType.TEXT)
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
     window._populate_queue([(source, destination)])
     window._pending_batch_jobs = [(source, destination)]
     window._last_export_jobs = [(source, destination)]
     window.start_batch_action.setEnabled(False)
     window.cancel_action.setEnabled(True)
 
-    window._export_finished("done")
+    window._export_finished("สำเร็จ 1 ไฟล์, ล้มเหลว 0 ไฟล์ | Workers: 1")
 
     assert not window.cancel_action.isEnabled()
     assert window.start_batch_action.isEnabled()
@@ -1424,6 +1431,7 @@ def test_export_finished_keeps_editable_source_preview(qtbot, tmp_path, monkeypa
     qtbot.addWidget(window)
     window._append_overlay(OverlayType.TEXT)
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         window,
         "_load_source",
@@ -1466,6 +1474,7 @@ def test_successful_export_opens_output_folder_when_requested(
     qtbot.addWidget(window)
     window._append_overlay(OverlayType.TEXT)
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         "mtpdflogo.presentation.main_window.QDesktopServices.openUrl",
         lambda url: opened.append(url.toLocalFile()) or True,
@@ -1491,6 +1500,7 @@ def test_output_folder_is_not_opened_when_unchecked_cancelled_or_partial_failure
     qtbot.addWidget(window)
     window._append_overlay(OverlayType.TEXT)
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         "mtpdflogo.presentation.main_window.QDesktopServices.openUrl",
         lambda url: opened.append(url.toLocalFile()) or True,
@@ -1502,6 +1512,7 @@ def test_output_folder_is_not_opened_when_unchecked_cancelled_or_partial_failure
     window._export_finished("สำเร็จ 1 ไฟล์, ล้มเหลว 0 ไฟล์ | Workers: 1")
     window.open_output_folder_on_finish.setChecked(True)
     window._export_finished("ยกเลิกแล้ว: สำเร็จ 0 ไฟล์ | Workers: 1")
+    window._show_file_error(str(source), "locked")
     window._export_finished("สำเร็จ 0 ไฟล์, ล้มเหลว 1 ไฟล์ | Workers: 1")
 
     assert opened == []
@@ -1528,12 +1539,14 @@ def test_cancel_button_marks_active_rows_and_restores_ready_state(
     qtbot.addWidget(window)
     window._append_overlay(OverlayType.TEXT)
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
     window._populate_queue([
         (completed_source, completed_destination),
         (pending_source, pending_destination),
     ])
     window.queue_table.item(0, 5).setText("Completed")
     window.queue_table.item(1, 5).setText("Processing")
+    window._last_export_jobs = list(window._pending_batch_jobs)
     worker = FakeWorker()
     window._worker = worker
     window.cancel_action.setEnabled(True)
@@ -1614,10 +1627,10 @@ def test_properties_controls_match_selected_text_and_logo_items(qtbot, tmp_path)
         color="#112233",
     )
     window._append_overlay(OverlayType.IMAGE, str(logo))
-    logo_item = window._overlays[1]
+    logo_item = window._overlays[0]
     logo_item.update(position=Position.TOP_RIGHT, logo_size=33, opacity=71, rotation=-15)
 
-    window.overlay_list.setCurrentRow(0)
+    window.overlay_list.setCurrentRow(1)
 
     assert window.type_value.text() == "Text"
     assert window.text_input.text() == "Approved"
@@ -1633,10 +1646,10 @@ def test_properties_controls_match_selected_text_and_logo_items(qtbot, tmp_path)
     assert not window.logo_button.isEnabled()
     assert not window.logo_size.isEnabled()
 
-    window.overlay_list.setCurrentRow(1)
+    window.overlay_list.setCurrentRow(0)
 
     assert window.type_value.text() == "Logo"
-    assert window.logo_value.text() == str(logo)
+    assert window.logo_value.toolTip() == str(logo)
     assert window.position.currentData() == Position.TOP_RIGHT
     assert window.logo_size.value() == 33
     assert window.opacity.value() == 71
@@ -1733,11 +1746,11 @@ def test_delete_middle_then_add_keeps_unique_overlay_identity(qtbot) -> None:
     ids = [item["id"] for item in window._overlays]
     assert len(ids) == len(set(ids)) == 3
     assert original_ids[0] in ids and original_ids[2] in ids
-    assert window.overlay_list.currentItem().data(Qt.ItemDataRole.UserRole) == ids[-1]
-    before = [dict(item) for item in window._overlays[:-1]]
+    assert window.overlay_list.currentItem().data(Qt.ItemDataRole.UserRole) == ids[0]
+    before = [dict(item) for item in window._overlays[1:]]
     window.text_input.setText("new item only")
-    assert window._overlays[-1]["text"] == "new item only"
-    assert window._overlays[:-1] == before
+    assert window._overlays[0]["text"] == "new item only"
+    assert window._overlays[1:] == before
 
 
 def test_loading_duplicate_preset_ids_repairs_list_identity(qtbot, tmp_path) -> None:
@@ -1762,7 +1775,7 @@ def test_loading_duplicate_preset_ids_repairs_list_identity(qtbot, tmp_path) -> 
     ]
     assert len(model_ids) == len(set(model_ids)) == 2
     assert list_ids == model_ids
-    assert model_ids[0] == "duplicate"
+    assert model_ids[-1] == "duplicate"  # The first layer in the file is drawn at the back.
 
 
 def test_loading_new_folder_replaces_queue_but_preserves_overlays(qtbot, tmp_path) -> None:

@@ -9,6 +9,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from mtpdflogo.config.job_options import job_lines
+from mtpdflogo.config.logo_files import load_logo, logo_lines
 from mtpdflogo.domain.models import OverlayType, Position, PositionMode
 
 PRESET_SCHEMA_VERSION = 4
@@ -49,6 +51,7 @@ def save_overlay_preset(
     path: Path,
     overlays: list[dict[str, Any]],
     page_filter: dict[str, Any] | None = None,
+    job: dict[str, Any] | None = None,
 ) -> None:
     """Persist the current text/logo overlay settings as TOML."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +95,7 @@ def save_overlay_preset(
                 f"logo_width_mm = {mm_settings['logo_width_mm']!r}",
                 f"anchor_mode = {_quote(mm_settings['anchor_mode'])}",
                 f"text = {_quote(item.get('text', ''))}",
-                f"asset_path = {_quote(item.get('asset_path', ''))}",
+                *logo_lines(path, item),
                 f"font = {_quote(item.get('font', ''))}",
                 f"font_size = {int(item.get('font_size', 32))}",
                 f"logo_size = {int(item.get('logo_size', 12))}",
@@ -103,6 +106,7 @@ def save_overlay_preset(
                 "",
             ]
         )
+    lines.extend(job_lines(job))
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".tmp", dir=path.parent, delete=False
     ) as temporary:
@@ -147,7 +151,7 @@ def load_overlay_preset(path: Path) -> list[dict[str, Any]]:
                 "font": str(raw_item.get("font", "")),
                 "logo_size": _bounded_int(raw_item.get("logo_size", 12), 1, 100),
                 "text": str(raw_item.get("text", "")),
-                "asset_path": str(raw_item.get("asset_path", "")),
+                **load_logo(path, raw_item),
                 "color": str(raw_item.get("color", "#000000")),
                 "z_index": _bounded_int(raw_item.get("z_index", index - 1), -10000, 10000),
             }

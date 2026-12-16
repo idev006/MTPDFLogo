@@ -10,8 +10,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-MAX_RECENT_SETTINGS = 5
+MAX_RECENT_SETTINGS = 10
 AI_MODES = ("auto", "on", "off")
+STARTUP_MODES = ("last", "default", "none")  # Which settings file to open at startup.
 
 
 @dataclass(slots=True)
@@ -22,6 +23,7 @@ class UserPreferences:
     default_settings_file: Path | None = None
     recent_settings_files: list[Path] = field(default_factory=list)
     open_output_folder_on_finish: bool = False
+    startup_settings: str = "last"  # One of STARTUP_MODES.
     ai_mode: str = "off"  # One of AI_MODES.
     ai_model: str = ""
     ai_send_words: bool = False  # Allow sending near words found in documents.
@@ -71,6 +73,11 @@ def load_preferences(path: Path | None = None) -> UserPreferences:
         open_output_folder_on_finish=bool(
             behavior.get("open_output_folder_on_finish", False)
         ),
+        startup_settings=(
+            behavior["startup_settings"]
+            if behavior.get("startup_settings") in STARTUP_MODES
+            else "last"
+        ),
         ai_mode=_ai_mode(ai),
         ai_model=str(ai.get("model", "")),
         ai_send_words=ai.get("send_document_words") is True,
@@ -117,6 +124,7 @@ def save_preferences(preferences: UserPreferences, path: Path | None = None) -> 
             "\n[behavior]\n"
             "open_output_folder_on_finish = "
             f"{str(preferences.open_output_folder_on_finish).lower()}\n"
+            f"startup_settings = {json.dumps(preferences.startup_settings)}\n"
             "\n[ai]\n"
             f"mode = {json.dumps(preferences.ai_mode)}\n"
             f"model = {json.dumps(preferences.ai_model)}\n"

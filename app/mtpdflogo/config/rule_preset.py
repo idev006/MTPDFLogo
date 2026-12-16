@@ -8,6 +8,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from mtpdflogo.config.job_options import job_lines
+from mtpdflogo.config.logo_files import load_logo, logo_lines
 from mtpdflogo.config.overlay_preset import (
     accepted_words_lines,
     load_accepted_words,
@@ -24,7 +26,9 @@ def is_rule_preset(path: Path) -> bool:
         return int(tomllib.load(preset_file).get("schema_version", 0)) in {5, 6}
 
 
-def save_rule_preset(path: Path, groups: list[dict[str, Any]]) -> None:
+def save_rule_preset(
+    path: Path, groups: list[dict[str, Any]], job: dict[str, Any] | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         f"schema_version = {RULE_PRESET_SCHEMA_VERSION}",
@@ -67,7 +71,8 @@ def save_rule_preset(path: Path, groups: list[dict[str, Any]]) -> None:
             for condition in branch.get("conditions", []):
                 lines.extend(_condition_lines(condition))
             for index, overlay in enumerate(branch.get("overlays", []), 1):
-                lines.extend(_overlay_lines(overlay, index))
+                lines.extend(_overlay_lines(path, overlay, index))
+    lines.extend(job_lines(job))
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".tmp", dir=path.parent, delete=False
     ) as temporary:
@@ -133,7 +138,7 @@ def load_rule_preset(path: Path) -> list[dict[str, Any]]:
                         else _int(raw_branch.get("max_occurrences", 0), 0, 1_000_000)
                     ),
                     "overlays": [
-                        _load_overlay(item, overlay_index)
+                        _load_overlay(path, item, overlay_index)
                         for overlay_index, item in enumerate(raw_branch.get("overlays", []), 1)
                     ],
                 }
@@ -193,7 +198,7 @@ def _load_condition(raw: dict[str, Any], index: int) -> dict[str, Any]:
     }
 
 
-def _overlay_lines(item: dict[str, Any], index: int) -> list[str]:
+def _overlay_lines(path: Path, item: dict[str, Any], index: int) -> list[str]:
     mm = normalize_mm_settings(item)
     overlay_type = _value(item.get("type"), OverlayType.TEXT.value)
     default_position = (
@@ -218,7 +223,7 @@ def _overlay_lines(item: dict[str, Any], index: int) -> list[str]:
         f"logo_width_mm = {mm['logo_width_mm']}",
         f"anchor_mode = {_quote(mm['anchor_mode'])}",
         f"text = {_quote(item.get('text', ''))}",
-        f"asset_path = {_quote(item.get('asset_path', ''))}",
+        *logo_lines(path, item),
         f"font = {_quote(item.get('font', ''))}",
         f"font_size = {_int(item.get('font_size', 32), 6, 240)}",
         f"logo_size = {_int(item.get('logo_size', 12), 1, 100)}",
@@ -230,7 +235,7 @@ def _overlay_lines(item: dict[str, Any], index: int) -> list[str]:
     ]
 
 
-def _load_overlay(raw: dict[str, Any], index: int) -> dict[str, Any]:
+def _load_overlay(path: Path, raw: dict[str, Any], index: int) -> dict[str, Any]:
     overlay_type = OverlayType(str(raw.get("type", OverlayType.TEXT.value)))
     default_position = (
         Position.TOP_RIGHT
@@ -249,7 +254,7 @@ def _load_overlay(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "y_percent": _float(raw.get("y_percent"), 50.0),
         **normalize_mm_settings(raw),
         "text": str(raw.get("text", "")),
-        "asset_path": str(raw.get("asset_path", "")),
+        **load_logo(path, raw),
         "font": str(raw.get("font", "")),
         "font_size": _int(raw.get("font_size", 32), 6, 240),
         "logo_size": _int(raw.get("logo_size", 12), 1, 100),

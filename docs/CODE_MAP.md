@@ -1,6 +1,6 @@
 # MTPDFLogo — แผนที่โค้ด
 
-สำรวจเมื่อ 2026-12-15 บน branch `codex/compound-rule-conditions` (รวมการแก้ที่ยังไม่ commit)
+สำรวจเมื่อ 2026-12-15 ปรับปรุง 2026-12-16 บน branch `codex/compound-rule-conditions` (รวมการแก้ที่ยังไม่ commit)
 
 เอกสารนี้บอกว่า **โค้ดอยู่ตรงไหนและทำงานต่อกันอย่างไร** ส่วนข้อกำหนดว่าโปรแกรมต้องทำอะไร ดูที่ [SSOT.md](SSOT.md)
 
@@ -49,6 +49,12 @@ flowchart TD
 | รายงานหน้าที่ไม่ได้ประทับ | `models.StampReport` → `queue_state.stamp_report_text` |
 | ทำหลายไฟล์พร้อมกัน, ยกเลิก | `export_engine.ExportEngine` |
 | ข้ามไฟล์ที่ทำเสร็จแล้ว | `export_policy.settings_fingerprint`, `is_resume_match` และ `ExportEngine.run` |
+| เปิดงานเดิม, ชื่อชุดบนหัวหน้าต่าง, เตือนยังไม่บันทึก | `MainWindow.open_startup_settings`, `_apply_job_options`, `_settings_modified`, `_may_discard_settings` |
+| โฟลเดอร์ที่เก็บในไฟล์ Settings | `config/job_options.py` |
+| ค่าอัตโนมัติในข้อความ (วันที่ เลขหน้า เลขรัน) | `application/text_tokens.py`, `MainWindow._fill_preview_text` |
+| เก็บและหารูป Logo ของชุด Settings | `config/logo_files.py` |
+| ลากไฟล์มาวาง | `MainWindow.dropEvent` → `_open_dropped` |
+| ล้อเมาส์เปลี่ยนค่าเอง | `presentation/wheel_guard.py` |
 | บันทึก/โหลด Settings | `config/overlay_preset.py` (แบบเดิม), `config/rule_preset.py` (มี Rule Group) |
 | โฟลเดอร์ล่าสุด, ขนาดหน้าต่าง | `config/preferences.py` |
 | ค่าเริ่มต้นของโปรแกรม | `config/app.toml` อ่านโดย `config/loader.py` |
@@ -197,5 +203,5 @@ sequenceDiagram
 2. **`main_window.py` ใหญ่เกินไป** — ถือทั้งสถานะ กฎ คิว Preview และ Export ส่วนที่น่าแยกก่อนคือตัวแก้ Rule Group และตัววาด Preview
 3. **เงื่อนไข resume เขียนซ้ำสองที่** — `is_resume_match` และใน `ExportEngine.run` ต้องแก้พร้อมกัน
 4. **เขียน/อ่าน Overlay ลง TOML ซ้ำสองที่** — `overlay_preset.py` และ `rule_preset.py`
-5. **Preview กับ Export วาดคนละวิธีในโหมดที่ไม่ใช่มิลลิเมตร** — Preview ใช้ฟอนต์ของ Qt ส่วน Export ใช้ Pillow ขนาดข้อความอาจต่างกันเล็กน้อย
+5. **Preview ใช้ตัววาดข้อความเดียวกับ Export** — `render_text_layer` (PDF) และ `render_image_text` (รูปภาพ) ถ้าแก้การวาดข้อความ ให้แก้ที่สองฟังก์ชันนี้ อย่าวาดด้วยฟอนต์ของ Qt แยกต่างหาก
 6. **โค้ดที่มีแต่เทสต์เรียกใช้** — `batch.BatchRunner`, `batch.discover_pdf_files`, `models.OverlayItem`

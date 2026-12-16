@@ -17,6 +17,7 @@ from mtpdflogo.application.page_ranges import PageRange, page_in_ranges, parse_p
 from mtpdflogo.application.positioning import resolve_overlay_top_left
 from mtpdflogo.application.rule_pipeline import resolve_page_overlays
 from mtpdflogo.application.text_matching import count_words, normalize_text, searchable_text
+from mtpdflogo.application.text_tokens import TextTokens
 from mtpdflogo.domain.models import OverlayType, Position, PositionMode, StampReport
 from mtpdflogo.domain.rules import RuleGroup, RuleScope
 
@@ -322,6 +323,7 @@ def apply_overlays(
     rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    tokens: TextTokens | None = None,
 ) -> StampReport:
     """Create one marked PDF and report the pages that received no overlay."""
     if source.resolve() == destination.resolve():
@@ -374,6 +376,8 @@ def apply_overlays(
                 )
             stamped = False
             if should_apply:
+                if tokens is not None:
+                    active = tokens.fill_specs(active, page_number, total_pages)
                 for spec in active:
                     if spec.overlay_type is OverlayType.TEXT and not spec.text:
                         continue

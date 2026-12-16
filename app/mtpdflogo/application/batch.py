@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from mtpdflogo.config.logo_files import is_logo_folder
+
 SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 SUPPORTED_INPUT_SUFFIXES = {".pdf", *SUPPORTED_IMAGE_SUFFIXES}
 
@@ -70,6 +72,8 @@ def discover_supported_files(
             path.is_file()
             and path.suffix.lower() in SUPPORTED_INPUT_SUFFIXES
             and _within_depth(path, root, max_depth)
+            # Logos stored beside a settings file are not documents to stamp.
+            and (path.parent == source or not is_logo_folder(path.parent))
         )
     )
 
@@ -104,7 +108,7 @@ def build_jobs(
         source = source.resolve()
         relative_parent = (
             source.parent.relative_to(root)
-            if preserve_subfolders and root
+            if preserve_subfolders and root and source.is_relative_to(root)
             else Path()
         )
         destination_dir = output_folder / relative_parent
