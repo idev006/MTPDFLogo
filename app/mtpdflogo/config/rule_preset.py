@@ -8,7 +8,11 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from mtpdflogo.config.overlay_preset import normalize_mm_settings
+from mtpdflogo.config.overlay_preset import (
+    accepted_words_lines,
+    load_accepted_words,
+    normalize_mm_settings,
+)
 from mtpdflogo.domain.models import OverlayType, Position, PositionMode
 from mtpdflogo.domain.rules import ConditionLogic, RuleScope
 
@@ -165,6 +169,7 @@ def _condition_lines(condition: dict[str, Any]) -> list[str]:
         f"scope = {_quote(condition.get('scope', RuleScope.PAGE.value))}",
         f"min_occurrences = {max(0, int(condition.get('min_occurrences', 0)))}",
         f"max_occurrences = {persisted_maximum}",
+        *accepted_words_lines(condition),
         "",
     ]
 
@@ -184,6 +189,7 @@ def _load_condition(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "max_occurrences": (
             None if maximum < 0 else _int(maximum, 0, 1_000_000)
         ),
+        **load_accepted_words(raw),
     }
 
 

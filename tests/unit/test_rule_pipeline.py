@@ -1,6 +1,7 @@
 from dataclasses import replace
 
 from mtpdflogo.application.rule_pipeline import (
+    blocking_rule_issues,
     evaluate_rule_group,
     resolve_page_overlays,
     validate_rule_groups,
@@ -214,6 +215,19 @@ def test_disabled_conditions_are_ignored_but_empty_active_stack_never_matches() 
         _group(empty), page_text="missing", page_number=1
     ).branch_id is None
     assert any("ต้องมี Condition" in issue for issue in validate_rule_groups([_group(empty)]))
+
+
+def test_unfinished_disabled_branch_and_condition_do_not_block() -> None:
+    ready = RuleCondition("ready", "ready", "amount", 1, 1)
+    blank = RuleCondition("blank", "blank", "", 1, 1)
+
+    active = RuleBranch("draft", "draft", (), conditions=(blank,))
+    assert blocking_rule_issues([_group(active)])
+
+    unused = replace(blank, enabled=False)
+    branch = RuleBranch("main", "main", (), conditions=(ready, unused))
+    draft = replace(active, enabled=False, conditions=(replace(blank, id="other"),))
+    assert blocking_rule_issues([_group(branch, draft)]) == []
 
 
 def test_repeated_condition_expression_is_counted_once_per_group(monkeypatch) -> None:

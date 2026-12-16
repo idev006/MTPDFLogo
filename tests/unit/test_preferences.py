@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from mtpdflogo.config.preferences import UserPreferences, load_preferences, save_preferences
 
 
@@ -44,3 +45,21 @@ def test_remember_settings_file_keeps_recent_unique_and_limited(tmp_path: Path) 
     assert preferences.recent_settings_files[0] == files[3].resolve()
     assert len(preferences.recent_settings_files) == 5
     assert len(set(preferences.recent_settings_files)) == 5
+
+
+def test_ai_preferences_default_off_and_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.toml"
+    assert (UserPreferences().ai_mode, UserPreferences().ai_model) == ("off", "")
+    save_preferences(UserPreferences(ai_mode="auto", ai_model='maker/"x"'), path)
+    loaded = load_preferences(path)
+    assert (loaded.ai_mode, loaded.ai_model) == ("auto", 'maker/"x"')
+
+
+@pytest.mark.parametrize(
+    ("content", "mode"),
+    [("enabled = true", "on"), ("enabled = false", "off"), ('mode = "strange"', "off")],
+)
+def test_old_or_unknown_ai_settings(tmp_path, content: str, mode: str) -> None:
+    path = tmp_path / "preferences.toml"
+    path.write_text(f"[ai]\n{content}\n", encoding="utf-8")
+    assert load_preferences(path).ai_mode == mode

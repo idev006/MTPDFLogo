@@ -67,6 +67,7 @@ def save_overlay_preset(
                 f"min_occurrences = {int(page_filter.get('min_occurrences', 0))}",
                 f"max_occurrences = {int(page_filter.get('max_occurrences', 100))}",
                 f"page_ranges = {_quote(page_filter.get('page_ranges', ''))}",
+                *accepted_words_lines(page_filter),
                 "",
             ]
         )
@@ -154,6 +155,21 @@ def load_overlay_preset(path: Path) -> list[dict[str, Any]]:
     return overlays
 
 
+def accepted_words_lines(settings: dict[str, Any]) -> list[str]:
+    """Write confirmed spellings only when there are some, so older files stay the same."""
+    words = [str(word) for word in settings.get("accepted_words") or ()]
+    return [f"accepted_words = {json.dumps(words, ensure_ascii=False)}"] if words else []
+
+
+def load_accepted_words(raw: dict[str, Any]) -> dict[str, list[str]]:
+    """Return the matching settings entry, or nothing when no spelling was confirmed."""
+    words = raw.get("accepted_words")
+    if not isinstance(words, list):
+        return {}
+    cleaned = [word for word in words if isinstance(word, str) and word.strip()]
+    return {"accepted_words": cleaned} if cleaned else {}
+
+
 def load_page_filter_options(path: Path) -> dict[str, Any]:
     """Load optional page filter settings from a TOML preset file."""
     data = _load_preset_data(path)
@@ -167,6 +183,7 @@ def load_page_filter_options(path: Path) -> dict[str, Any]:
         "min_occurrences": _bounded_int(raw_filter.get("min_occurrences", 0), 0, 100),
         "max_occurrences": _bounded_int(raw_filter.get("max_occurrences", 100), 0, 100),
         "page_ranges": str(raw_filter.get("page_ranges", "")),
+        **load_accepted_words(raw_filter),
     }
 
 

@@ -45,7 +45,10 @@ def validate_physical_source(
     if source.suffix.lower() == ".pdf":
         with fitz.open(source) as document:
             for number, page in enumerate(document, 1):
-                if rule and (not rule.matches_page(number) or not rule.matches(page.get_text())):
+                if rule and (
+                    not rule.matches_page(number, document.page_count)
+                    or not rule.matches(page.get_text())
+                ):
                     continue
                 check(page.rect.width, page.rect.height, 72 / 25.4, number)
     else:
@@ -118,6 +121,7 @@ def validate_rule_physical_source(
                     page_text=page.get_text("text"),
                     page_number=page_number,
                     document_text=document_text,
+                    page_count=document.page_count,
                 )
                 check(selected, page.rect.width, page.rect.height, 72 / 25.4, page_number)
     else:
@@ -126,6 +130,7 @@ def validate_rule_physical_source(
             page_text="",
             page_number=1,
             document_text="",
+            page_count=1,
         )
         with Image.open(source) as image:
             image = ImageOps.exif_transpose(image)

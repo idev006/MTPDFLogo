@@ -40,6 +40,7 @@ def rule_groups_to_models(
                     case_sensitive=bool(condition.get("case_sensitive", False)),
                     negate=bool(condition.get("negate", False)),
                     scope=RuleScope(str(condition.get("scope", RuleScope.PAGE.value))),
+                    accepted_words=tuple(map(str, condition.get("accepted_words") or ())),
                 )
                 for condition in branch.get("conditions", [])
             )

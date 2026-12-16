@@ -268,7 +268,7 @@ def test_batch_workspace_groups_controls_and_summary(qtbot) -> None:
     assert window.batch_progress.format() == "พร้อมเริ่มเมื่อข้อมูลครบ"
     assert window.worker_count.value() >= 1
     assert window.open_output_folder_on_finish.text() == "เปิด Output เมื่อเสร็จ"
-    assert window.page_filter_enabled.text() == "วางเฉพาะหน้าที่พบคำนี้"
+    assert window.page_filter_enabled.text() == "กรองหน้าด้วยคำค้นหรือช่วงหน้า"
     assert window.page_filter_ranges.placeholderText() == "ช่วงหน้า เช่น 1-3,5,10-"
     assert window.page_filter_min.minimum() == 0
     assert window.page_filter_min.maximum() == 100
@@ -852,7 +852,7 @@ def test_pasted_output_folder_updates_queue_and_start_button(qtbot, tmp_path) ->
     window._populate_queue([(source, Path())])
 
     assert not window.start_batch_action.isEnabled()
-    assert "ยังไม่มีไฟล์ใน queue" in window.start_batch_action.toolTip()
+    assert "เลือก Output Folder" in window.start_batch_action.toolTip()
 
     window.batch_output_folder.setText(str(output))
     qtbot.keyClick(window.batch_output_folder, Qt.Key.Key_Enter)
@@ -895,6 +895,62 @@ def test_compound_rules_report_actual_blocker_and_ignore_legacy_filter(qtbot, tm
 
     assert window.start_batch_action.isEnabled()
     assert window.start_batch_action.toolTip() == "พร้อมเริ่ม Batch"
+
+
+def test_loaded_empty_draft_group_does_not_block_valid_rule_group(qtbot, tmp_path) -> None:
+    preset = tmp_path / "rules-with-draft.toml"
+    configured = MainWindow()
+    qtbot.addWidget(configured)
+    configured._add_rule_group()
+    configured.rule_keyword.setText("amount")
+    configured._rule_controls_changed()
+    configured._append_overlay(OverlayType.TEXT)
+    configured._add_rule_group()  # Deliberately leave this second Group empty.
+    configured._save_overlay_settings_to_file(preset)
+
+    restored = MainWindow()
+    qtbot.addWidget(restored)
+    assert restored._load_overlay_settings_file(preset)
+    source = tmp_path / "input.pdf"
+    destination = tmp_path / "out" / "input-watermask.pdf"
+    source.touch()
+    destination.parent.mkdir()
+    restored._populate_queue([(source, destination)])
+
+    assert len(restored._rule_groups) == 2
+    assert len(restored._rule_models(export_only=True)) == 1
+    assert restored._rule_error() is None
+    assert restored.start_batch_action.isEnabled()
+
+    restored.rule_group_combo.setCurrentIndex(1)
+    assert "Draft" in restored.rule_diagnostic.text()
+
+
+def test_start_button_follows_layer_edits_made_after_queueing_files(qtbot, tmp_path) -> None:
+    source = tmp_path / "input.pdf"
+    destination = tmp_path / "out" / "input-watermask.pdf"
+    source.touch()
+    destination.parent.mkdir()
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window._populate_queue([(source, destination)])
+    assert not window.start_batch_action.isEnabled()
+    assert "เพิ่ม Text หรือ Logo" in window.start_batch_action.toolTip()
+
+    window._append_overlay(OverlayType.TEXT)
+    assert window.start_batch_action.isEnabled()
+    assert window.readiness_label.text() == "พร้อมเริ่ม Batch"
+
+    window.text_input.setText("")
+    assert not window.start_batch_action.isEnabled()
+    window.text_input.setText("ลายเซ็น")
+    assert window.start_batch_action.isEnabled()
+
+    window._delete_selected()
+    assert not window.start_batch_action.isEnabled()
+
+    window._append_overlay(OverlayType.IMAGE, str(tmp_path / "logo.png"))
+    assert window.start_batch_action.isEnabled()
 
 
 def test_batch_overall_progress_updates_from_worker_signal(qtbot) -> None:
@@ -1870,3 +1926,127 @@ def test_real_export_uses_different_rule_branch_per_page(qtbot, tmp_path, monkey
 
     with fitz.open(destination) as result:
         assert [len(page.get_images(full=True)) for page in result] == [1, 1]
+
+
+def _pdf(path: Path, text: str = "receipt") -> Path:
+    document = fitz.open()
+    document.new_page().insert_text((50, 50), text)
+    document.save(path)
+    document.close()
+    return path
+
+
+def test_files_never_keep_a_destination_that_left_the_screen(qtbot, tmp_path) -> None:
+    source = _pdf(tmp_path / "input.pdf")
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window._append_overlay(OverlayType.TEXT)
+    window._populate_queue([(source, old / "input-watermask.pdf")])
+    assert window.start_batch_action.isEnabled()
+
+    window.batch_output_folder.setText(str(new))
+    window._batch_output_text_changed()
+    window.overwrite_outputs.toggle()
+
+    assert not window.start_batch_action.isEnabled()
+    assert "Output Folder" in window.readiness_label.text()
+    assert window._pending_batch_jobs == []
+
+    new.mkdir()
+    window._batch_output_text_changed()
+    assert window.start_batch_action.isEnabled()
+    assert window._pending_batch_jobs[0][1].parent == new
+
+
+def test_start_applies_a_typed_folder_that_was_not_committed(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    source = _pdf(tmp_path / "input.pdf")
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window._append_overlay(OverlayType.TEXT)
+    window.batch_output_folder.setText(str(old))
+    window._populate_queue([(source, old / "input-watermask.pdf")])
+    started = []
+    monkeypatch.setattr(window, "_start_export", lambda jobs: started.append(jobs))
+
+    window.batch_output_folder.selectAll()
+    window.batch_output_folder.insert(str(new))
+    window.batch_output_folder.setModified(True)
+    window.start_batch_action.trigger()
+
+    assert [job[1].parent for job in started[0]] == [new]
+
+
+def test_input_folder_skips_earlier_outputs_and_says_so(qtbot, tmp_path) -> None:
+    _pdf(tmp_path / "a.pdf")
+    _pdf(tmp_path / "a-watermask.pdf")
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.batch_input_folder.setText(str(tmp_path))
+    window._load_input_folder_files()
+
+    assert [source.name for source in window._queue_sources()] == ["a.pdf"]
+    assert "ข้ามไฟล์ที่ประทับแล้ว 1 ไฟล์" in window.queue_summary.text()
+    window._clear_queue()
+    assert "ข้ามไฟล์" not in window.queue_summary.text()
+
+
+def test_picked_outputs_need_confirmation_before_second_stamp(monkeypatch, qtbot, tmp_path) -> None:
+    window = MainWindow()
+    qtbot.addWidget(window)
+    fresh, stamped = tmp_path / "a.pdf", tmp_path / "b-watermask.pdf"
+    buttons = QMessageBox.StandardButton
+    for answer, expected in (
+        (buttons.Yes, [fresh]),
+        (buttons.No, [fresh, stamped]),
+        (buttons.Cancel, []),
+    ):
+        monkeypatch.setattr(QMessageBox, "question", lambda *args, reply=answer: reply)
+        assert window._confirm_stamped_sources([fresh, stamped]) == expected
+
+
+def test_batch_warns_when_a_file_received_no_stamp(qtbot, tmp_path, monkeypatch) -> None:
+    source = _pdf(tmp_path / "input.pdf")
+    output = tmp_path / "out"
+    output.mkdir()
+    shown: list[tuple[str, str, str]] = []
+    for kind in ("information", "warning", "critical"):
+        monkeypatch.setattr(
+            QMessageBox,
+            kind,
+            lambda _parent, title, text, kind=kind: shown.append((kind, title, text)),
+        )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.open_output_folder_on_finish.setChecked(False)
+    window._append_overlay(OverlayType.TEXT)
+    window.page_filter_enabled.setChecked(True)
+    window.page_filter_keyword.setText("not in the file")
+    window.page_filter_min.setValue(1)
+    window.batch_output_folder.setText(str(output))
+    window._populate_queue([(source, output / "input-watermask.pdf")])
+
+    def run() -> None:
+        shown.clear()
+        window.start_batch_action.trigger()
+        qtbot.waitUntil(lambda: bool(shown) and not window._export_busy(), timeout=30000)
+
+    run()
+    assert shown[0][0] == "warning"
+    assert "ไม่ได้ประทับเลย" in shown[0][2]
+    assert "ไม่ได้ประทับเลย" in window.results_table.item(0, 2).text()
+
+    run()  # The resumed run skips the file but must still say it has no stamp.
+    assert shown[0][0] == "warning"
+
+    window.page_filter_enabled.setChecked(False)
+    window.overwrite_outputs.setChecked(True)
+    run()
+    assert shown[0][0] == "information"
+    assert window.results_table.item(0, 2).text() == "ประทับครบ 1 หน้า"

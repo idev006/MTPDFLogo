@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 import tempfile
-import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import fitz
 from PIL import Image, ImageDraw, ImageFont
@@ -16,8 +16,12 @@ from PIL import Image, ImageDraw, ImageFont
 from mtpdflogo.application.page_ranges import PageRange, page_in_ranges, parse_page_ranges
 from mtpdflogo.application.positioning import resolve_overlay_top_left
 from mtpdflogo.application.rule_pipeline import resolve_page_overlays
-from mtpdflogo.domain.models import OverlayType, Position, PositionMode
+from mtpdflogo.application.text_matching import count_words, normalize_text, searchable_text
+from mtpdflogo.domain.models import OverlayType, Position, PositionMode, StampReport
 from mtpdflogo.domain.rules import RuleGroup, RuleScope
+
+# Logo pixels per PDF point: 4 is 288 dpi.
+_LOGO_RASTER_SCALE = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +56,7 @@ class PageTextRule:
     case_sensitive: bool = False
     use_regex: bool = False
     page_ranges: str = ""
+    accepted_words: tuple[str, ...] = ()
     _compiled_regex: re.Pattern[str] | None = field(
         default=None,
         init=False,
@@ -64,7 +69,7 @@ class PageTextRule:
         repr=False,
         compare=False,
     )
-    _searchable_keyword: str | None = field(
+    _searchable_words: tuple[str, ...] | None = field(
         default=None,
         init=False,
         repr=False,
@@ -72,23 +77,22 @@ class PageTextRule:
     )
 
     def normalized_pattern(self) -> str:
-        return unicodedata.normalize("NFKD", self.keyword)
+        return normalize_text(self.keyword)
 
     def count_occurrences(self, text: str) -> int:
         if not self.keyword.strip():
             return 0
         if self.use_regex:
-            content = unicodedata.normalize("NFKD", text)
+            content = normalize_text(text)
             count = 0
             for _match in self.compiled_regex().finditer(content):
                 count += 1
                 if self.max_occurrences is not None and count > self.max_occurrences:
                     return count
             return count
-        content = _searchable_text(text, self.case_sensitive)
-        return _count_keyword_occurrences(
-            content,
-            self.searchable_keyword(),
+        return count_words(
+            searchable_text(text, self.case_sensitive),
+            self.searchable_words(),
             stop_after=self.max_occurrences,
         )
 
@@ -105,15 +109,18 @@ class PageTextRule:
             )
         return self._compiled_regex
 
-    def searchable_keyword(self) -> str:
-        """Return a cached plain keyword normalized the same way pages are searched."""
-        if self._searchable_keyword is None:
+    def searchable_words(self) -> tuple[str, ...]:
+        """Return the cached keyword and accepted words, normalized like the pages."""
+        if self._searchable_words is None:
             object.__setattr__(
                 self,
-                "_searchable_keyword",
-                _searchable_text(self.keyword, self.case_sensitive),
+                "_searchable_words",
+                tuple(
+                    searchable_text(word, self.case_sensitive)
+                    for word in (self.keyword, *self.accepted_words)
+                ),
             )
-        return self._searchable_keyword
+        return self._searchable_words
 
     def matches(self, text: str) -> bool:
         return self.matches_count(self.count_occurrences(text))
@@ -128,8 +135,8 @@ class PageTextRule:
             return False
         return True
 
-    def matches_page(self, page_number: int) -> bool:
-        return page_in_ranges(page_number, self.parsed_page_ranges())
+    def matches_page(self, page_number: int, page_count: int | None = None) -> bool:
+        return page_in_ranges(page_number, self.parsed_page_ranges(), page_count)
 
     def parsed_page_ranges(self) -> tuple[PageRange, ...]:
         if self._parsed_page_ranges is None:
@@ -139,33 +146,6 @@ class PageTextRule:
                 parse_page_ranges(self.page_ranges),
             )
         return self._parsed_page_ranges
-
-
-def _searchable_text(value: str, case_sensitive: bool) -> str:
-    normalized = unicodedata.normalize("NFKD", value)
-    if not case_sensitive:
-        normalized = normalized.casefold()
-    return "".join(normalized.split())
-
-
-def _count_keyword_occurrences(
-    content: str,
-    keyword: str,
-    *,
-    stop_after: int | None,
-) -> int:
-    if not keyword:
-        return 0
-    count = 0
-    start = 0
-    while True:
-        index = content.find(keyword, start)
-        if index < 0:
-            return count
-        count += 1
-        if stop_after is not None and count > stop_after:
-            return count
-        start = index + len(keyword)
 
 
 def _requires_explicit_font(value: str) -> bool:
@@ -215,7 +195,14 @@ def _apply_text_as_image(
     stream = BytesIO()
     image.save(stream, format="PNG")
     rect = _anchor_rect(page_rect, spec, spec.position, width, height, spec.margin_pt)
-    page.insert_image(rect, stream=stream.getvalue(), overlay=True)
+    _insert_upright(page, rect, stream=stream.getvalue())
+
+
+def _insert_upright(page: fitz.Page, rect: fitz.Rect, **image: Any) -> int:
+    """Insert at a rect measured on the page as displayed, honouring /Rotate."""
+    return page.insert_image(
+        rect * page.derotation_matrix, rotate=page.rotation, overlay=True, **image
+    )
 
 
 def render_text_layer(spec: PdfOverlaySpec) -> tuple[Image.Image, float, float]:
@@ -274,8 +261,8 @@ def render_physical_layer(
     )
     if not 0 < width <= 2000 * units_per_mm:
         raise ValueError("Invalid logo width")
-    # Render at 3 pixels per document unit without changing the physical extent.
-    raster_width = max(1, round(width * 3))
+    # Render above document resolution without changing the physical extent.
+    raster_width = max(1, round(width * _LOGO_RASTER_SCALE))
     factor = width / raster_width
     image = image.resize(
         (raster_width, max(1, round(raster_width * image.height / image.width))),
@@ -286,36 +273,45 @@ def render_physical_layer(
     return image, image.width * factor, image.height * factor
 
 
+# (asset, opacity, rotation, target width) -> (PDF xref, width, height) in points
+_ImageCache = dict[tuple[Path | None, float, int, int], tuple[int, float, float]]
+
+
 def _apply_image(
     page: fitz.Page,
     page_rect: fitz.Rect,
     spec: PdfOverlaySpec,
-    image_xrefs: dict[tuple[Path, float, int], int],
+    image_cache: _ImageCache,
 ) -> None:
+    target_width = max(1, round(page_rect.width * spec.width_percent / 100))
+    cache_key = (spec.asset_path, spec.opacity, spec.rotation, target_width)
+    cached = image_cache.get(cache_key)
+    if cached is not None:
+        # Decoding and resampling a large logo is slow, so do it once per document.
+        xref, width, height = cached
+        rect = _anchor_rect(page_rect, spec, spec.position, width, height, spec.margin_pt)
+        _insert_upright(page, rect, xref=xref)
+        return
     if spec.asset_path is None or not spec.asset_path.exists():
         raise FileNotFoundError(f"Logo asset not found: {spec.asset_path}")
     with Image.open(spec.asset_path) as source_image:
         image = source_image.convert("RGBA")
-        target_width = max(1, round(page_rect.width * spec.width_percent / 100))
-        target_height = max(1, round(target_width * image.height / image.width))
-        image = image.resize((target_width, target_height), Image.Resampling.LANCZOS)
+        # Keep logos sharp in print, but never invent pixels the source does not have.
+        raster_width = max(target_width, min(image.width, target_width * _LOGO_RASTER_SCALE))
+        raster_height = max(1, round(raster_width * image.height / image.width))
+        image = image.resize((raster_width, raster_height), Image.Resampling.LANCZOS)
         if spec.opacity < 1.0:
             alpha = image.getchannel("A").point(lambda value: round(value * spec.opacity))
             image.putalpha(alpha)
         if spec.rotation % 360:
             image = image.rotate(-spec.rotation, expand=True, resample=Image.Resampling.BICUBIC)
-    width = image.width
-    height = image.height
+    points_per_pixel = target_width / raster_width
+    width, height = image.width * points_per_pixel, image.height * points_per_pixel
     rect = _anchor_rect(page_rect, spec, spec.position, width, height, spec.margin_pt)
-    cache_key = (spec.asset_path, round(spec.opacity, 4), spec.rotation, round(width, 2))
-    xref = image_xrefs.get(cache_key)
-    if xref is None:
-        stream = BytesIO()
-        image.save(stream, format="PNG")
-        xref = page.insert_image(rect, stream=stream.getvalue())
-        image_xrefs[cache_key] = xref
-    else:
-        page.insert_image(rect, xref=xref, overlay=True)
+    stream = BytesIO()
+    image.save(stream, format="PNG")
+    xref = _insert_upright(page, rect, stream=stream.getvalue())
+    image_cache[cache_key] = (xref, width, height)
 
 
 def apply_overlays(
@@ -326,8 +322,8 @@ def apply_overlays(
     rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
-) -> None:
-    """Create one marked PDF from one source PDF without combining files."""
+) -> StampReport:
+    """Create one marked PDF and report the pages that received no overlay."""
     if source.resolve() == destination.resolve():
         raise ValueError("destination must not overwrite the source PDF")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -335,8 +331,9 @@ def apply_overlays(
         (item for item in overlays if item.enabled), key=lambda item: item.z_index
     )
     with fitz.open(source) as document:
-        image_xrefs: dict[tuple[Path, float, int], int] = {}
+        image_cache: _ImageCache = {}
         physical_cache = {}
+        unstamped_pages: list[int] = []
         total_pages = document.page_count
         document_text = None
         if rule_groups is not None and any(
@@ -362,6 +359,7 @@ def apply_overlays(
                     page_text=page.get_text("text"),
                     page_number=page_number,
                     document_text=document_text,
+                    page_count=total_pages,
                 )
                 active = sorted(
                     (item for item in selected if item.enabled),
@@ -371,14 +369,16 @@ def apply_overlays(
             else:
                 active = legacy_active
                 should_apply = page_text_rule is None or (
-                    page_text_rule.matches_page(page_number)
+                    page_text_rule.matches_page(page_number, total_pages)
                     and page_text_rule.matches(page.get_text("text"))
                 )
+            stamped = False
             if should_apply:
                 for spec in active:
+                    if spec.overlay_type is OverlayType.TEXT and not spec.text:
+                        continue
+                    stamped = True
                     if spec.position_mode is PositionMode.FIXED_MM or spec.width_mm is not None:
-                        if spec.overlay_type is OverlayType.TEXT and not spec.text:
-                            continue
                         key = (spec, page_rect.width, page.rotation)
                         if key not in physical_cache:
                             image, width, height = render_physical_layer(spec, page_rect.width)
@@ -389,15 +389,14 @@ def apply_overlays(
                         rect = _anchor_rect(
                             page_rect, spec, spec.position, width, height, spec.margin_pt
                         )
-                        xref = page.insert_image(
-                            rect * page.derotation_matrix, stream=data, xref=xref,
-                            rotate=page.rotation, overlay=True,
-                        )
+                        xref = _insert_upright(page, rect, stream=data, xref=xref)
                         physical_cache[key] = (data, width, height, xref)
                     elif spec.overlay_type is OverlayType.TEXT:
                         _apply_text(page, page_rect, spec)
                     else:
-                        _apply_image(page, page_rect, spec, image_xrefs)
+                        _apply_image(page, page_rect, spec, image_cache)
+            if not stamped:
+                unstamped_pages.append(page_number)
             if progress_callback:
                 progress_callback(page_number, total_pages)
         with tempfile.NamedTemporaryFile(
@@ -412,3 +411,4 @@ def apply_overlays(
             temporary_path.replace(destination)
         finally:
             temporary_path.unlink(missing_ok=True)
+    return StampReport(total_pages, tuple(unstamped_pages))

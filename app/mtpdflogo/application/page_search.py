@@ -61,7 +61,7 @@ def search_pdf_pages(
         page_count = document.page_count
         for page_index, page in enumerate(document):
             page_number = page_index + 1
-            if not rule.matches_page(page_number):
+            if not rule.matches_page(page_number, page_count):
                 continue
             text = page.get_text("text")
             occurrences = rule.count_occurrences(text)

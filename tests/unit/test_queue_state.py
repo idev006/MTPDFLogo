@@ -4,8 +4,10 @@ from mtpdflogo.application.queue_state import (
     blocked_start_message,
     queue_summary_text,
     readiness_message,
+    stamp_report_text,
     status_message,
 )
+from mtpdflogo.domain.models import StampReport
 
 
 def test_readiness_message_is_actionable() -> None:
@@ -54,3 +56,11 @@ def test_status_message_translates_known_queue_states() -> None:
     assert status_message("Processing") == "กำลังทำ"
     assert status_message("Completed") == "สำเร็จ"
     assert status_message("custom") == "custom"
+
+
+def test_stamp_report_text_names_unstamped_pages() -> None:
+    assert stamp_report_text(StampReport(3)) == "ประทับครบ 3 หน้า"
+    assert "ไม่ได้ประทับเลย" in stamp_report_text(StampReport(2, (1, 2)))
+    partial = stamp_report_text(StampReport(10, (1, 2, 3, 7)))
+    assert "6/10" in partial
+    assert partial.endswith("1-3, 7")

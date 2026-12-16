@@ -25,6 +25,7 @@ from mtpdflogo.application.batch import (
 )
 from mtpdflogo.application.export_policy import settings_fingerprint
 from mtpdflogo.application.rule_pipeline import resolve_page_overlays
+from mtpdflogo.domain.models import StampReport
 from mtpdflogo.domain.rules import RuleGroup
 from mtpdflogo.infrastructure.image_overlay_service import apply_image_overlays
 from mtpdflogo.infrastructure.pdf.overlay_service import (
@@ -37,6 +38,7 @@ ProgressCallback = Callable[[int, str], None]
 FileProgressCallback = Callable[[str, int, int], None]
 FileUpdatedCallback = Callable[[str, str, int], None]
 FileFailedCallback = Callable[[str, str], None]
+FileStampedCallback = Callable[[str, StampReport], None]
 
 
 @dataclass(slots=True)
@@ -45,6 +47,7 @@ class ExportCallbacks:
     file_progress: FileProgressCallback | None = None
     file_updated: FileUpdatedCallback | None = None
     file_failed: FileFailedCallback | None = None
+    file_stamped: FileStampedCallback | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +68,7 @@ def process_file_job(
     cancel_event: Any,
     progress_queue: Any,
     rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
-) -> None:
+) -> StampReport:
     """Top-level worker function so it is safe for Windows spawn/PyInstaller."""
     processor = (
         apply_image_overlays
@@ -80,8 +83,9 @@ def process_file_job(
                 page_text="",
                 page_number=1,
                 document_text="",
+                page_count=1,
             )
-        processor(
+        return processor(
             source,
             destination,
             image_specs,
@@ -90,17 +94,16 @@ def process_file_job(
                 (str(source), current, total)
             ),
         )
-    else:
-        options = {
-            "page_text_rule": page_text_rule,
-            "cancel_check": cancel_event.is_set,
-            "progress_callback": lambda current, total: progress_queue.put(
-                (str(source), current, total)
-            ),
-        }
-        if rule_groups is not None:
-            options["rule_groups"] = rule_groups
-        processor(source, destination, specs, **options)
+    options = {
+        "page_text_rule": page_text_rule,
+        "cancel_check": cancel_event.is_set,
+        "progress_callback": lambda current, total: progress_queue.put(
+            (str(source), current, total)
+        ),
+    }
+    if rule_groups is not None:
+        options["rule_groups"] = rule_groups
+    return processor(source, destination, specs, **options)
 
 
 class ExportEngine:
@@ -166,6 +169,11 @@ class ExportEngine:
             ):
                 completed += 1
                 skipped += 1
+                if "total_pages" in record:
+                    self._emit_file_stamped(
+                        str(source),
+                        StampReport(record["total_pages"], tuple(record["unstamped_pages"])),
+                    )
                 self._emit_file_progress(str(source), 1, 1)
                 self._emit_file_updated(str(source), "Completed", 100)
             else:
@@ -292,7 +300,7 @@ class ExportEngine:
         key = job_key(BatchJob(source, destination))
         try:
             source_stat = source.stat()
-            future.result()
+            report = future.result()
         except CancelledError:
             self._emit_file_updated(str(source), "Cancelled", 0)
             return completed, failures
@@ -325,8 +333,11 @@ class ExportEngine:
                 "source_size": source_stat.st_size,
                 "source_mtime_ns": source_stat.st_mtime_ns,
                 "settings_fingerprint": self.settings_fingerprint,
+                "total_pages": report.total_pages,
+                "unstamped_pages": list(report.unstamped_pages),
             }
             save_manifest(self.manifest_path, manifest)
+            self._emit_file_stamped(str(source), report)
             self._emit_file_progress(str(source), 1, 1)
             self._emit_file_updated(str(source), "Completed", 100)
         self._emit_progress(int((completed + failures) * 100 / total), source.name)
@@ -343,6 +354,10 @@ class ExportEngine:
     def _emit_file_updated(self, source: str, status: str, progress: int) -> None:
         if self.callbacks.file_updated is not None:
             self.callbacks.file_updated(source, status, progress)
+
+    def _emit_file_stamped(self, source: str, report: StampReport) -> None:
+        if self.callbacks.file_stamped is not None:
+            self.callbacks.file_stamped(source, report)
 
     def _emit_file_failed(self, source: str, error: str) -> None:
         if self.callbacks.file_failed is not None:

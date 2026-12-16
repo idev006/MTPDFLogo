@@ -30,6 +30,18 @@ class Position(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class StampReport:
+    """Which pages of one exported file received no overlay."""
+
+    total_pages: int
+    unstamped_pages: tuple[int, ...] = ()
+
+    @property
+    def stamped_pages(self) -> int:
+        return self.total_pages - len(self.unstamped_pages)
+
+
+@dataclass(frozen=True, slots=True)
 class OverlayItem:
     """One independently configurable text or image item."""
 

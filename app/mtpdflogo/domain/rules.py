@@ -35,6 +35,7 @@ class RuleCondition:
     case_sensitive: bool = False
     negate: bool = False
     scope: RuleScope = RuleScope.PAGE
+    accepted_words: tuple[str, ...] = ()
 
     def matches_count(self, count: int) -> bool:
         matched = count >= self.min_occurrences and (

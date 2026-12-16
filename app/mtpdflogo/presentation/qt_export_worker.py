@@ -16,6 +16,7 @@ class ExportWorker(QObject):
     file_progress = Signal(str, int, int)
     file_updated = Signal(str, str, int)
     file_failed = Signal(str, str)
+    file_stamped = Signal(str, object)
     finished = Signal(str)
     failed = Signal(str)
 
@@ -36,6 +37,7 @@ class ExportWorker(QObject):
                 file_progress=self.file_progress.emit,
                 file_updated=self.file_updated.emit,
                 file_failed=self.file_failed.emit,
+                file_stamped=self.file_stamped.emit,
             )
         }
         if rule_groups is not None:

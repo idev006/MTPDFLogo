@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
 from mtpdflogo.application.page_ranges import page_in_ranges, parse_page_ranges
+from mtpdflogo.application.text_matching import count_words, normalize_text, searchable_text
 from mtpdflogo.domain.rules import (
     ConditionLogic,
     RuleBranch,
@@ -17,6 +17,8 @@ from mtpdflogo.domain.rules import (
     RuleScope,
 )
 
+# keyword, use_regex, case_sensitive, scope, accepted words
+_CountKey = tuple[str, bool, bool, RuleScope, tuple[str, ...]]
 _MAX_REGEX_PATTERN_LENGTH = 500
 _NESTED_QUANTIFIER_PATTERN = re.compile(r"\([^)]*[+*][^)]*\)\s*[+*{]")
 
@@ -45,16 +47,19 @@ def evaluate_rule_group(
     page_text: str,
     page_number: int,
     document_text: str | None = None,
+    page_count: int | None = None,
 ) -> RuleMatch:
     """Select the first enabled matching branch, then the enabled else branch."""
-    if not group.enabled or not page_in_ranges(page_number, _parsed_ranges(group.page_ranges)):
+    if not group.enabled or not page_in_ranges(
+        page_number, _parsed_ranges(group.page_ranges), page_count
+    ):
         return RuleMatch(group.id, None, 0, ())
     content = (
         document_text
         if group.scope is RuleScope.DOCUMENT and document_text is not None
         else page_text
     )
-    count_cache: dict[tuple[str, bool, bool, RuleScope], int] = {}
+    count_cache: dict[_CountKey, int] = {}
     legacy_count: int | None = None
     last_results: tuple[ConditionResult, ...] = ()
     fallback: RuleBranch | None = None
@@ -119,13 +124,14 @@ def _evaluate_condition(
     *,
     page_text: str,
     document_text: str | None,
-    count_cache: dict[tuple[str, bool, bool, RuleScope], int],
+    count_cache: dict[_CountKey, int],
 ) -> ConditionResult:
     key = (
         condition.keyword,
         condition.use_regex,
         condition.case_sensitive,
         condition.scope,
+        condition.accepted_words,
     )
     if key not in count_cache:
         content = (
@@ -133,11 +139,17 @@ def _evaluate_condition(
             if condition.scope is RuleScope.DOCUMENT and document_text is not None
             else page_text
         )
-        count_cache[key] = count_occurrences(
+        counter = (
+            _count_in_document
+            if condition.scope is RuleScope.DOCUMENT and document_text is not None
+            else count_occurrences
+        )
+        count_cache[key] = counter(
             content,
             condition.keyword,
             use_regex=condition.use_regex,
             case_sensitive=condition.case_sensitive,
+            accepted_words=condition.accepted_words,
         )
     count = count_cache[key]
     return ConditionResult(condition.id, count, condition.matches_count(count))
@@ -149,6 +161,7 @@ def resolve_page_overlays(
     page_text: str,
     page_number: int,
     document_text: str | None = None,
+    page_count: int | None = None,
 ) -> tuple[list[Any], list[RuleMatch]]:
     """Resolve layers from every enabled group while preserving group/branch order."""
     overlays: list[Any] = []
@@ -159,6 +172,7 @@ def resolve_page_overlays(
             page_text=page_text,
             page_number=page_number,
             document_text=document_text,
+            page_count=page_count,
         )
         matches.append(match)
         overlays.extend(match.overlays)
@@ -183,7 +197,7 @@ def validate_rule_groups(groups: list[RuleGroup] | tuple[RuleGroup, ...]) -> lis
             if _NESTED_QUANTIFIER_PATTERN.search(group.keyword):
                 issues.append(f"{group.name}: Regex มี nested quantifier ที่เสี่ยงทำงานช้า")
             try:
-                re.compile(unicodedata.normalize("NFKD", group.keyword))
+                re.compile(normalize_text(group.keyword))
             except re.error as error:
                 issues.append(f"{group.name}: Regex ไม่ถูกต้อง: {error}")
         try:
@@ -212,7 +226,9 @@ def validate_rule_groups(groups: list[RuleGroup] | tuple[RuleGroup, ...]) -> lis
                             f"{condition.name}"
                         )
                     seen_condition_ids.add(condition.id)
-                    issues.extend(_condition_issues(group.name, branch.name, condition))
+                    # Evaluation skips disabled items, so an unfinished draft must not block.
+                    if branch.enabled and condition.enabled:
+                        issues.extend(_condition_issues(group.name, branch.name, condition))
                 continue
             maximum = branch.max_occurrences
             if branch.min_occurrences < 0 or (
@@ -258,7 +274,7 @@ def _condition_issues(
             issues.append(f"{prefix}: Regex มี nested quantifier ที่เสี่ยงทำงานช้า")
         try:
             _compiled_pattern(
-                unicodedata.normalize("NFKD", condition.keyword),
+                normalize_text(condition.keyword),
                 condition.case_sensitive,
             )
         except re.error as error:
@@ -277,18 +293,24 @@ def count_occurrences(
     *,
     use_regex: bool = False,
     case_sensitive: bool = False,
+    accepted_words: tuple[str, ...] = (),
 ) -> int:
     """Count with the same Unicode/whitespace semantics as legacy page search."""
     if not keyword.strip():
         return 0
-    content = unicodedata.normalize("NFKD", text)
-    pattern = unicodedata.normalize("NFKD", keyword)
     if use_regex:
-        return sum(1 for _ in _compiled_pattern(pattern, case_sensitive).finditer(content))
-    if not case_sensitive:
-        content = content.casefold()
-        pattern = pattern.casefold()
-    return "".join(content.split()).count("".join(pattern.split()))
+        pattern = _compiled_pattern(normalize_text(keyword), case_sensitive)
+        return sum(1 for _ in pattern.finditer(normalize_text(text)))
+    return count_words(
+        searchable_text(text, case_sensitive),
+        tuple(searchable_text(word, case_sensitive) for word in (keyword, *accepted_words)),
+    )
+
+
+@lru_cache(maxsize=16)
+def _count_in_document(text: str, keyword: str, **options: Any) -> int:
+    """Count once per document instead of again for every page."""
+    return count_occurrences(text, keyword, **options)
 
 
 @lru_cache(maxsize=128)

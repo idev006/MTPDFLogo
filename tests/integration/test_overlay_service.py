@@ -1,7 +1,8 @@
 from pathlib import Path
 
 import fitz
-from mtpdflogo.domain.models import OverlayType, Position, PositionMode
+import pytest
+from mtpdflogo.domain.models import OverlayType, Position, PositionMode, StampReport
 from mtpdflogo.domain.rules import RuleBranch, RuleCondition, RuleGroup
 from mtpdflogo.infrastructure.pdf.overlay_service import (
     PageTextRule,
@@ -105,6 +106,51 @@ def test_rotated_logo_cache_is_reused_without_double_rotation(tmp_path: Path) ->
         assert [len(page.get_images(full=True)) for page in result] == [1, 1]
 
 
+def test_percent_logo_is_decoded_once_per_rendered_size(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "pages.pdf"
+    logo = tmp_path / "logo.png"
+    output = tmp_path / "output.pdf"
+    document = fitz.open()
+    for width, height in ((600, 800), (600, 800), (800, 600), (600, 800), (800, 600)):
+        document.new_page(width=width, height=height)
+    document.save(source)
+    document.close()
+    Image.new("RGBA", (400, 200), (255, 0, 0, 255)).save(logo)
+    opened: list[Path] = []
+    real_open = Image.open
+
+    def counting_open(path, *args, **kwargs):
+        if path == logo:
+            opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", counting_open)
+    apply_overlays(
+        source,
+        output,
+        [
+            PdfOverlaySpec(
+                OverlayType.IMAGE, position, asset_path=logo, width_percent=20, rotation=90
+            )
+            for position in (Position.TOP_LEFT, Position.BOTTOM_RIGHT)
+        ],
+    )
+
+    assert len(opened) == 2  # One per page width, shared by both positions.
+    with fitz.open(output) as result:
+        for page in result:
+            width = page.rect.width * 0.2
+            xrefs = {image[0] for image in page.get_images()}
+            boxes = sorted(
+                (box for xref in xrefs for box in page.get_image_rects(xref)),
+                key=lambda box: box.x0,
+            )
+            assert len(boxes) == 2
+            assert all(abs(box.height - width) < 1 for box in boxes)
+            assert all(abs(box.width - width / 2) < 1 for box in boxes)
+            assert boxes[0].x0 < page.rect.width / 2 < boxes[1].x0
+
+
 def test_overlay_service_reports_real_page_progress(tmp_path: Path) -> None:
     source = tmp_path / "progress.pdf"
     output = tmp_path / "progress_marked.pdf"
@@ -202,11 +248,11 @@ def test_page_text_rule_reuses_compiled_regex_for_large_searches() -> None:
 def test_page_text_rule_reuses_normalized_plain_keyword() -> None:
     rule = PageTextRule("จำนวน เงิน")
 
-    first = rule.searchable_keyword()
-    second = rule.searchable_keyword()
+    first = rule.searchable_words()
+    second = rule.searchable_words()
 
     assert first is second
-    assert first == "จํานวนเงิน"
+    assert first == ("จํานวนเงิน",)
     assert rule.matches("จํานวน\nเงิน")
 
 
@@ -338,3 +384,117 @@ def test_compound_conditions_gate_overlay_export_per_page(tmp_path: Path) -> Non
 
     with fitz.open(output) as result:
         assert [len(page.get_images(full=True)) for page in result] == [1, 0, 0]
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("physical", [False, True])
+def test_logo_is_upright_at_displayed_top_left_on_rotated_pages(
+    tmp_path: Path, rotation: int, physical: bool
+) -> None:
+    source, logo, output = tmp_path / "in.pdf", tmp_path / "logo.png", tmp_path / "out.pdf"
+    document = fitz.open()
+    document.new_page(width=600, height=800).set_rotation(rotation)
+    document.save(source)
+    document.close()
+    image = Image.new("RGB", (200, 100), (0, 0, 255))
+    image.paste((255, 0, 0), (0, 0, 100, 100))  # The left half is red.
+    image.save(logo)
+
+    apply_overlays(
+        source,
+        output,
+        [
+            PdfOverlaySpec(
+                OverlayType.IMAGE,
+                Position.TOP_LEFT,
+                asset_path=logo,
+                width_percent=20,
+                width_mm=40 if physical else None,
+            )
+        ],
+    )
+
+    with fitz.open(output) as result:
+        page = result[0]
+        width = 40 * 72 / 25.4 if physical else page.rect.width * 0.2
+        pixels = page.get_pixmap()
+        middle = round(18 + width / 4)
+        assert pixels.pixel(round(18 + width * 0.25), middle) == (255, 0, 0)
+        assert pixels.pixel(round(18 + width * 0.75), middle) == (0, 0, 255)
+        assert pixels.pixel(round(18 + width + 5), middle) == (255, 255, 255)
+
+
+def test_rotated_page_text_is_drawn_at_displayed_top_left(tmp_path: Path) -> None:
+    source, output = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    document = fitz.open()
+    document.new_page(width=600, height=800).set_rotation(90)
+    document.save(source)
+    document.close()
+
+    apply_overlays(
+        source, output, [PdfOverlaySpec(OverlayType.TEXT, Position.TOP_LEFT, text="LONG TEXT LINE")]
+    )
+
+    with fitz.open(output) as result:
+        pixels = result[0].get_pixmap()
+        image = Image.frombytes("L", (pixels.width, pixels.height), bytes(pixels.samples[::3]))
+        left, top, right, bottom = image.point(lambda value: 255 - value).getbbox()
+        assert left < 100 and top < 100
+        assert right - left > 2 * (bottom - top)
+
+
+def test_percent_logo_keeps_print_resolution_without_upscaling(tmp_path: Path) -> None:
+    source, output = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    document = fitz.open()
+    document.new_page(width=600, height=800)
+    document.save(source)
+    document.close()
+    for pixels, expected in ((2000, 240), (150, 150)):
+        logo = tmp_path / f"logo-{pixels}.png"
+        Image.new("RGB", (pixels, pixels), "red").save(logo)
+        apply_overlays(
+            source,
+            output,
+            [
+                PdfOverlaySpec(
+                    OverlayType.IMAGE, Position.TOP_LEFT, asset_path=logo, width_percent=10
+                )
+            ],
+        )
+        with fitz.open(output) as result:
+            info = result[0].get_image_info()[0]
+            assert info["width"] == expected
+            assert abs(fitz.Rect(info["bbox"]).width - 60) < 0.1
+
+
+def test_stamp_report_lists_pages_without_overlay(tmp_path: Path) -> None:
+    source, output = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    document = fitz.open()
+    for text in ("receipt", "cover", "receipt"):
+        document.new_page().insert_text((50, 50), text)
+    document.save(source)
+    document.close()
+    specs = [PdfOverlaySpec(OverlayType.TEXT, Position.TOP_LEFT, text="OK")]
+
+    assert apply_overlays(source, output, specs) == StampReport(3)
+    assert apply_overlays(
+        source, output, specs, page_text_rule=PageTextRule("receipt")
+    ) == StampReport(3, (2,))
+    empty = [PdfOverlaySpec(OverlayType.TEXT, Position.TOP_LEFT, text="")]
+    assert apply_overlays(source, output, empty).stamped_pages == 0
+
+
+def test_last_page_is_resolved_per_document(tmp_path: Path) -> None:
+    for pages in (1, 4):
+        source = tmp_path / f"{pages}.pdf"
+        with fitz.open() as document:
+            for _ in range(pages):
+                document.new_page()
+            document.save(source)
+        report = apply_overlays(
+            source,
+            tmp_path / f"{pages}-out.pdf",
+            [PdfOverlaySpec(OverlayType.TEXT, Position.MIDDLE_CENTER, text="X")],
+            page_text_rule=PageTextRule("", page_ranges="last"),
+        )
+        assert report.unstamped_pages == tuple(range(1, pages))

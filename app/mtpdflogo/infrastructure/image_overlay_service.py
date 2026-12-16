@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from mtpdflogo.application.positioning import resolve_overlay_top_left
-from mtpdflogo.domain.models import OverlayType, PositionMode
+from mtpdflogo.domain.models import OverlayType, PositionMode, StampReport
 from mtpdflogo.infrastructure.pdf.overlay_service import (
     PdfOverlaySpec,
     _requires_explicit_font,
@@ -23,8 +23,8 @@ def apply_image_overlays(
     overlays: list[PdfOverlaySpec],
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
-) -> None:
-    """Create one watermarked image from one source image."""
+) -> StampReport:
+    """Create one watermarked image; the report treats the image as one page."""
     if source.resolve() == destination.resolve():
         raise ValueError("destination must not overwrite the source image")
     if cancel_check and cancel_check():
@@ -33,10 +33,12 @@ def apply_image_overlays(
     active = sorted((item for item in overlays if item.enabled), key=lambda item: item.z_index)
     with Image.open(source) as source_image:
         base = ImageOps.exif_transpose(source_image).convert("RGBA")
+        stamped = False
         for spec in active:
+            if spec.overlay_type is OverlayType.TEXT and not spec.text:
+                continue
+            stamped = True
             if spec.position_mode is PositionMode.FIXED_MM or spec.width_mm is not None:
-                if spec.overlay_type is OverlayType.TEXT and not spec.text:
-                    continue
                 layer, width, height = render_physical_layer(spec, base.width, 96 / 25.4)
                 layer = layer.resize(
                     (max(1, round(width)), max(1, round(height))), Image.Resampling.LANCZOS
@@ -49,6 +51,7 @@ def apply_image_overlays(
         _save_atomically(base, destination)
     if progress_callback:
         progress_callback(1, 1)
+    return StampReport(1, () if stamped else (1,))
 
 
 def _apply_text(base: Image.Image, spec: PdfOverlaySpec) -> None:

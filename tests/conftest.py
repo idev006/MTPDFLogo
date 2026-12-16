@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
 
@@ -35,3 +37,20 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "installer_smoke: slow tests that install and verify the source zip package",
     )
+
+
+@pytest.fixture(autouse=True)
+def isolated_api_key(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Keep tests away from the real .env and environment key."""
+    from mtpdflogo.infrastructure import secret_store
+
+    saved: dict[str, str] = {}
+    monkeypatch.delenv(secret_store.API_KEY_NAME, raising=False)
+    monkeypatch.setattr(
+        secret_store,
+        "load_api_key",
+        lambda: saved.get("key") or os.environ.get(secret_store.API_KEY_NAME, ""),
+    )
+    monkeypatch.setattr(secret_store, "save_api_key", lambda value: saved.update(key=value))
+    monkeypatch.setattr(secret_store, "delete_api_key", lambda: saved.pop("key", None))
+    return saved

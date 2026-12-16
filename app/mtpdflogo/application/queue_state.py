@@ -1,5 +1,7 @@
 """Headless queue status helpers for the batch workspace."""
 
+from mtpdflogo.domain.models import StampReport
+
 READINESS_MESSAGES = {
     "ready": "พร้อมเริ่ม",
     "running": "กำลังประมวลผล",
@@ -49,6 +51,28 @@ def blocked_start_message(reason: str) -> str:
     if reason == "ready":
         return "พร้อมเริ่ม Batch"
     return f"เริ่มไม่ได้: {message}"
+
+
+def stamp_report_text(report: StampReport) -> str:
+    """Describe which pages were stamped, as evidence for the results table."""
+    if not report.unstamped_pages:
+        return f"ประทับครบ {report.total_pages} หน้า"
+    if not report.stamped_pages:
+        return f"ไม่ได้ประทับเลย (0/{report.total_pages} หน้า) — ตรวจเงื่อนไขหน้าหรือคำค้น"
+    return (
+        f"ประทับ {report.stamped_pages}/{report.total_pages} หน้า — "
+        f"ไม่ได้ประทับหน้า {_compact_pages(report.unstamped_pages)}"
+    )
+
+
+def _compact_pages(pages: tuple[int, ...]) -> str:
+    ranges: list[list[int]] = []
+    for page in pages:
+        if ranges and page == ranges[-1][1] + 1:
+            ranges[-1][1] = page
+        else:
+            ranges.append([page, page])
+    return ", ".join(str(low) if low == high else f"{low}-{high}" for low, high in ranges)
 
 
 def status_message(status: str) -> str:

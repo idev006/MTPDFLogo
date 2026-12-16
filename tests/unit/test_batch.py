@@ -6,6 +6,7 @@ from mtpdflogo.application.batch import (
     build_jobs,
     discover_pdf_files,
     discover_supported_files,
+    is_stamped_output,
     load_manifest,
     output_is_inside_input,
     save_manifest,
@@ -109,3 +110,9 @@ def test_output_is_inside_input_detects_nested_output(tmp_path: Path) -> None:
     assert output_is_inside_input(input_root, output_root)
     assert not output_is_inside_input(input_root, tmp_path / "outside")
     assert not output_is_inside_input(None, output_root)
+
+
+def test_is_stamped_output_matches_only_the_configured_suffix() -> None:
+    assert is_stamped_output(Path("a-watermask.pdf"), "-watermask")
+    assert not is_stamped_output(Path("watermask-a.pdf"), "-watermask")
+    assert not is_stamped_output(Path("a.pdf"), "")

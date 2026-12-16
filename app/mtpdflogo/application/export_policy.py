@@ -23,6 +23,10 @@ from mtpdflogo.application.rule_pipeline import blocking_rule_issues
 from mtpdflogo.domain.rules import RuleGroup
 from mtpdflogo.infrastructure.pdf.overlay_service import PageTextRule, PdfOverlaySpec
 
+# Raise this when the same settings start to draw or select pages differently, so that resume
+# does not keep files made by an older renderer.
+RENDERER_VERSION = 3
+
 
 @dataclass(frozen=True, slots=True)
 class BatchReadiness:
@@ -158,6 +162,7 @@ def settings_fingerprint(
 ) -> str:
     """Return a stable fingerprint for resume-safe batch decisions."""
     payload = {
+        "renderer_version": RENDERER_VERSION,
         "overlays": [
             {
                 "overlay_type": str(spec.overlay_type),
@@ -193,6 +198,7 @@ def settings_fingerprint(
                 "case_sensitive": page_text_rule.case_sensitive,
                 "use_regex": page_text_rule.use_regex,
                 "page_ranges": page_text_rule.page_ranges,
+                "accepted_words": page_text_rule.accepted_words,
             }
             if page_text_rule
             else None
@@ -241,6 +247,7 @@ def _rule_groups_payload(
                                 "case_sensitive": condition.case_sensitive,
                                 "negate": condition.negate,
                                 "scope": str(condition.scope),
+                                "accepted_words": condition.accepted_words,
                             }
                             for condition in branch.conditions
                         ],

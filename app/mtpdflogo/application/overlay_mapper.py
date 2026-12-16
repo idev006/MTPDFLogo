@@ -146,6 +146,7 @@ def page_text_rule_from_options(
     max_occurrences: int,
     use_regex: bool,
     page_ranges: str = "",
+    accepted_words: tuple[str, ...] = (),
 ) -> PageTextRule | None:
     """Build a PageTextRule from UI-like options."""
     keyword = keyword.strip()
@@ -158,4 +159,5 @@ def page_text_rule_from_options(
         max_occurrences=max_occurrences if max_occurrences > 0 else None,
         use_regex=use_regex,
         page_ranges=page_ranges,
+        accepted_words=() if use_regex else accepted_words,
     )

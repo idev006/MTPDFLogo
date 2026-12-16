@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -45,6 +47,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -67,12 +70,14 @@ from mtpdflogo.application.batch import (
     SUPPORTED_INPUT_SUFFIXES,
     build_jobs,
     discover_supported_files,
+    is_stamped_output,
     output_is_inside_input,
 )
 from mtpdflogo.application.export_policy import (
     evaluate_batch_readiness,
     preflight_batch_export,
 )
+from mtpdflogo.application.near_matches import NearMatchScan, allowed_errors
 from mtpdflogo.application.overlay_identity import (
     ensure_unique_overlay_ids,
     new_overlay_id,
@@ -84,9 +89,15 @@ from mtpdflogo.application.overlay_mapper import (
     page_filter_error,
     page_text_rule_from_options,
 )
+from mtpdflogo.application.page_ranges import page_in_ranges, parse_page_ranges
 from mtpdflogo.application.page_search import search_pdf_batch, search_pdf_pages
 from mtpdflogo.application.positioning import point_to_percent, resolve_overlay_top_left
-from mtpdflogo.application.queue_state import blocked_start_message, queue_summary_text
+from mtpdflogo.application.queue_state import (
+    blocked_start_message,
+    queue_summary_text,
+    stamp_report_text,
+)
+from mtpdflogo.application.rule_assistant import RuleProposal
 from mtpdflogo.application.rule_mapper import all_rule_overlays, rule_groups_to_models
 from mtpdflogo.application.rule_pipeline import (
     blocking_rule_issues,
@@ -105,15 +116,33 @@ from mtpdflogo.config import (
     save_preferences,
     save_rule_preset,
 )
-from mtpdflogo.domain.models import OverlayType, Position, PositionMode
+from mtpdflogo.domain.models import OverlayType, Position, PositionMode, StampReport
+from mtpdflogo.domain.rules import RuleScope
 from mtpdflogo.infrastructure.pdf.overlay_service import (
     PageTextRule,
     PdfOverlaySpec,
     render_physical_layer,
 )
+from mtpdflogo.presentation.ai_dialogs import AiSettingsDialog, RuleAssistantDialog
+from mtpdflogo.presentation.near_words_dialog import NearWordsDialog
+from mtpdflogo.presentation.page_range_combo import CUSTOM_PAGES, PageRangeCombo
 from mtpdflogo.presentation.progress_delegate import ProgressDelegate
 from mtpdflogo.presentation.qt_export_worker import ExportWorker
 from mtpdflogo.presentation.resize_handle import OverlayResizeHandle
+
+PAGE_RANGE_HELP = (
+    "เว้นว่าง = ทุกหน้า\n"
+    "1-3,5 = หน้า 1 ถึง 3 และหน้า 5\n"
+    "10- = ตั้งแต่หน้า 10 เป็นต้นไป\n"
+    "last = หน้าสุดท้าย, last-1 = รองสุดท้าย, last-2-last = สามหน้าท้าย\n"
+    "!1 = ยกเว้นหน้าแรก, !last = ยกเว้นหน้าสุดท้าย"
+)
+
+
+NEAR_WORDS_HELP = (
+    "หาคำที่สะกดเกือบตรงกับคำค้นใน PDF ทุกไฟล์ใน Queue (หรือไฟล์ที่เปิดอยู่)\n"
+    "แล้วเลือกเองว่าคำไหนให้นับรวม ทำในเครื่องทั้งหมด"
+)
 
 
 class RangeSlider(QWidget):
@@ -327,6 +356,9 @@ class MainWindow(QMainWindow):
         self._last_export_jobs: list[tuple[Path, Path]] = []
         self._export_started_at: float | None = None
         self._batch_readiness_reason = "missing_jobs"
+        self._skipped_stamped_count = 0
+        self._page_filter_words: tuple[str, ...] = ()
+        self._stamp_reports: dict[str, StampReport] = {}
         self._preview_bakes_overlays = True
         self._preview_zoom = 1.0
         self._preview_page_index = 0
@@ -435,7 +467,10 @@ class MainWindow(QMainWindow):
             }:
                 settings_menu.addAction(toolbar_action)
                 toolbar.removeAction(toolbar_action)
+        settings_menu.addSeparator()
+        settings_menu.addAction("ตั้งค่า AI...", self._open_ai_settings)
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._update_ai_controls()
         central = QWidget()
         central_layout = QVBoxLayout(central)
         central_layout.setContentsMargins(10, 8, 10, 10)
@@ -564,8 +599,14 @@ class MainWindow(QMainWindow):
             index = self.preview_file.findData(previous)
             self.preview_file.setCurrentIndex(max(0, index))
             self.preview_file.blockSignals(False)
+        skipped_note = (
+            f" | ข้ามไฟล์ที่ประทับแล้ว {self._skipped_stamped_count} ไฟล์ "
+            "(ถ้าต้องการใช้ ให้เพิ่มด้วยปุ่ม เลือกไฟล์)"
+            if self._skipped_stamped_count
+            else ""
+        )
         if total == 0:
-            self.queue_summary.setText("ยังไม่มีไฟล์ใน queue")
+            self.queue_summary.setText("ยังไม่มีไฟล์ใน queue" + skipped_note)
             return
         statuses: dict[str, int] = {}
         for row in range(total):
@@ -582,6 +623,7 @@ class MainWindow(QMainWindow):
                 workers=workers,
                 readiness_reason=self._batch_readiness_reason,
             )
+            + skipped_note
         )
 
     @staticmethod
@@ -765,8 +807,11 @@ class MainWindow(QMainWindow):
         for index, (source, destination) in enumerate(self._last_export_jobs):
             row = self._queue_row_for_source(str(source))
             status = self.queue_table.item(row, 5).text() if row is not None else "Unknown"
-            error = self.queue_table.item(row, 6).text() if row is not None else ""
-            for column, value in enumerate((str(destination), status, error)):
+            detail = self.queue_table.item(row, 6).text() if row is not None else ""
+            report = self._stamp_reports.get(str(source))
+            if not detail and report is not None:
+                detail = stamp_report_text(report)
+            for column, value in enumerate((str(destination), status, detail)):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
                 item.setData(Qt.ItemDataRole.UserRole, str(source))
@@ -889,15 +934,25 @@ class MainWindow(QMainWindow):
         options_layout.setSpacing(8)
         search_group = QGroupBox("Search / Page Filter — เลือกหน้าเป้าหมาย")
         search_layout = QVBoxLayout(search_group)
+        page_row = QHBoxLayout()
+        self.page_choice = PageRangeCombo()
+        self.page_choice.setToolTip("ใช้ได้กับเอกสารทุกแบบ รวมถึงไฟล์สแกน โดยไม่ต้องใส่คำค้น")
+        self.page_choice.chosen.connect(self._page_choice_selected)
+        page_row.addWidget(QLabel("ช่วงหน้าที่ใช้"))
+        page_row.addWidget(self.page_choice, 1)
+        self.page_filter_ai_button = QPushButton("ตั้งเงื่อนไขด้วย AI...")
+        self.page_filter_ai_button.clicked.connect(self._open_rule_assistant)
+        search_layout.addLayout(page_row)
+        search_layout.addWidget(self.page_filter_ai_button)
         first_row = QVBoxLayout()
-        self.page_filter_enabled = QCheckBox("วางเฉพาะหน้าที่พบคำนี้")
+        self.page_filter_enabled = QCheckBox("กรองหน้าด้วยคำค้นหรือช่วงหน้า")
         self.page_filter_enabled.setToolTip(
             "ใช้ text layer ของ PDF ไม่ใช่ OCR; ถ้า PDF เป็นสแกนล้วนอาจค้นไม่พบ"
         )
         self.page_filter_enabled.toggled.connect(self._page_filter_changed)
         self.page_filter_keyword = QLineEdit()
         self.page_filter_keyword.setPlaceholderText("เช่น จำนวนเงิน หรือ regex")
-        self.page_filter_keyword.textChanged.connect(self._page_filter_changed)
+        self.page_filter_keyword.textChanged.connect(self._page_filter_keyword_changed)
         self.page_filter_regex = QCheckBox("Regex")
         self.page_filter_regex.toggled.connect(self._page_filter_changed)
         first_row.addWidget(self.page_filter_enabled)
@@ -908,9 +963,7 @@ class MainWindow(QMainWindow):
         second_row = QHBoxLayout()
         self.page_filter_ranges = QLineEdit()
         self.page_filter_ranges.setPlaceholderText("ช่วงหน้า เช่น 1-3,5,10-")
-        self.page_filter_ranges.setToolTip(
-            "เว้นว่าง = ทุกหน้า; ใช้ 10- เพื่อหมายถึงตั้งแต่หน้า 10 เป็นต้นไป"
-        )
+        self.page_filter_ranges.setToolTip(PAGE_RANGE_HELP)
         self.page_filter_ranges.textChanged.connect(self._page_filter_changed)
         self.page_filter_min = QSpinBox()
         self.page_filter_min.setRange(0, 100)
@@ -934,7 +987,7 @@ class MainWindow(QMainWindow):
         self.page_filter_range_slider.rangeChanged.connect(
             self._page_filter_range_slider_changed
         )
-        second_row.addWidget(QLabel("ช่วงหน้า"))
+        second_row.addWidget(QLabel("กำหนดช่วงเอง"))
         second_row.addWidget(self.page_filter_ranges, 1)
         search_layout.addLayout(second_row)
 
@@ -962,6 +1015,13 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.test_queue_filter_button)
         action_row.addStretch()
         search_layout.addLayout(action_row)
+        self.near_words_button = QPushButton("หาคำใกล้เคียง...")
+        self.near_words_button.setToolTip(NEAR_WORDS_HELP)
+        self.near_words_button.clicked.connect(self._find_page_filter_near_words)
+        search_layout.addWidget(self.near_words_button)
+        self.page_filter_words_label = QLabel()
+        self.page_filter_words_label.setWordWrap(True)
+        search_layout.addWidget(self.page_filter_words_label)
 
         self.page_filter_result = QLabel("Search ยังไม่ได้ทดสอบ")
         self.page_filter_result.setWordWrap(True)
@@ -1092,6 +1152,9 @@ class MainWindow(QMainWindow):
         group_buttons.addWidget(add_group)
         group_buttons.addWidget(remove_group)
         layout.addLayout(group_buttons)
+        self.rule_ai_button = QPushButton("ตั้งเงื่อนไขด้วย AI...")
+        self.rule_ai_button.clicked.connect(self._open_rule_assistant)
+        layout.addWidget(self.rule_ai_button)
         self.rule_group_enabled = QCheckBox("เปิดใช้งาน Rule Group")
         self.rule_group_enabled.toggled.connect(self._rule_controls_changed)
         layout.addWidget(self.rule_group_enabled)
@@ -1105,9 +1168,13 @@ class MainWindow(QMainWindow):
         self.rule_group_name.editingFinished.connect(self._rule_controls_changed)
         self.rule_page_ranges = QLineEdit()
         self.rule_page_ranges.setPlaceholderText("ทุกหน้า หรือ 1-3,5")
+        self.rule_page_ranges.setToolTip(PAGE_RANGE_HELP)
+        self.rule_page_choice = PageRangeCombo()
+        self.rule_page_choice.chosen.connect(self._rule_page_choice_selected)
         self.rule_page_ranges.editingFinished.connect(self._rule_controls_changed)
         group_form.addRow("ชื่อ", self.rule_group_name)
-        group_form.addRow("ช่วงหน้า", self.rule_page_ranges)
+        group_form.addRow("ช่วงหน้าที่ใช้", self.rule_page_choice)
+        group_form.addRow("กำหนดเอง", self.rule_page_ranges)
         layout.addLayout(group_form)
         branch_guide = QLabel(
             "IF / ELIF / ELSE — ตรวจจากบนลงล่าง และเลือก Branch แรกที่ตรง"
@@ -1197,6 +1264,13 @@ class MainWindow(QMainWindow):
         condition_form.addRow("ไม่เกิน", self.branch_max)
         condition_form.addRow("ช่วง 0–100", self.branch_range)
         condition_layout.addLayout(condition_form)
+        self.rule_near_words_button = QPushButton("หาคำใกล้เคียง...")
+        self.rule_near_words_button.setToolTip(NEAR_WORDS_HELP)
+        self.rule_near_words_button.clicked.connect(self._find_condition_near_words)
+        condition_layout.addWidget(self.rule_near_words_button)
+        self.rule_words_label = QLabel()
+        self.rule_words_label.setWordWrap(True)
+        condition_layout.addWidget(self.rule_words_label)
         layout.addWidget(condition_box)
         self.rule_diagnostic = QLabel(
             "โหมดเดิม: Page Filter หนึ่งเงื่อนไข ใช้ได้ตามปกติ"
@@ -1279,6 +1353,8 @@ class MainWindow(QMainWindow):
             value=3,
             use_regex=self.page_filter_regex.isChecked(),
         )
+        if self._page_filter_words and not self.page_filter_regex.isChecked():
+            condition["accepted_words"] = list(self._page_filter_words)
         group = {
             "id": group_id,
             "name": f"Rule Group {len(self._rule_groups) + 1}",
@@ -1359,6 +1435,8 @@ class MainWindow(QMainWindow):
             use_regex=bool(current.get("use_regex", False)) if current else False,
             scope=str(current.get("scope", "page")) if current else "page",
         )
+        if current and current.get("accepted_words"):
+            condition["accepted_words"] = list(current["accepted_words"])
         branch = {
             "id": self._new_rule_id(
                 "branch", [item["id"] for item in group["branches"]]
@@ -1486,9 +1564,11 @@ class MainWindow(QMainWindow):
         else:
             interval = f"{minimum}–{int(maximum)}"
         prefix = "NOT " if condition.get("negate", False) else ""
+        words = len(condition.get("accepted_words") or ())
+        extra = f" (+{words} คำใกล้เคียง)" if words else ""
         regex = "Regex: " if condition.get("use_regex", False) else ""
         scope = "ทั้งเอกสาร" if condition.get("scope") == "document" else "หน้านี้"
-        return f"{prefix}{regex}“{keyword}” {interval} ครั้ง · {scope}"
+        return f"{prefix}{regex}“{keyword}”{extra} {interval} ครั้ง · {scope}"
 
     def _rebuild_condition_list(self) -> None:
         branch = self._active_rule_branch()
@@ -1557,6 +1637,8 @@ class MainWindow(QMainWindow):
             use_regex=bool(current.get("use_regex", False)) if current else False,
             scope=str(current.get("scope", "page")) if current else "page",
         )
+        if current and current.get("accepted_words"):
+            condition["accepted_words"] = list(current["accepted_words"])
         branch.setdefault("conditions", []).append(condition)
         self._active_condition_id = condition["id"]
         self._rebuild_rule_controls(preserve_selection=True)
@@ -1596,6 +1678,8 @@ class MainWindow(QMainWindow):
         if branch is not None and not branch.get("is_else"):
             branch["condition_logic"] = str(self.branch_condition_logic.currentData())
         if condition is not None:
+            if self.rule_keyword.text() != condition.get("keyword") or self.rule_regex.isChecked():
+                condition.pop("accepted_words", None)  # They were confirmed for another word.
             condition.update(
                 {
                     "keyword": self.rule_keyword.text(),
@@ -1686,6 +1770,7 @@ class MainWindow(QMainWindow):
         for control in (
             self.rule_group_enabled,
             self.rule_group_name,
+            self.rule_page_choice,
             self.rule_page_ranges,
         ):
             control.setEnabled(enabled)
@@ -1697,6 +1782,7 @@ class MainWindow(QMainWindow):
             self.rule_group_enabled.setChecked(False)
             self.rule_group_name.clear()
             self.rule_page_ranges.clear()
+        self.rule_page_choice.show_expression(self.rule_page_ranges.text())
         is_normal_branch = branch is not None and not branch.get("is_else")
         self.branch_condition_logic.setEnabled(is_normal_branch)
         self.condition_list.setEnabled(is_normal_branch)
@@ -1706,6 +1792,14 @@ class MainWindow(QMainWindow):
             )
             self.branch_condition_logic.setCurrentIndex(max(0, logic_index))
         condition_enabled = condition is not None
+        self.rule_near_words_button.setEnabled(
+            condition is not None
+            and not condition.get("use_regex")
+            and bool(str(condition.get("keyword", "")).strip())
+        )
+        self.rule_words_label.setText(
+            self._accepted_words_text((condition or {}).get("accepted_words") or ())
+        )
         for control in (
             self.rule_keyword,
             self.rule_regex,
@@ -1758,15 +1852,20 @@ class MainWindow(QMainWindow):
                 "โหมดเดิม: Page Filter หนึ่งเงื่อนไข ใช้ได้ตามปกติ"
             )
             return
+        group = self._active_rule_group()
+        if group is not None and not self._rule_group_is_executable(group):
+            self.rule_diagnostic.setText(
+                "Draft — Group นี้ยังไม่มี Layer ที่ใช้งาน และจะถูกข้ามตอน Export"
+            )
+            return
         try:
-            groups = rule_groups_to_models(self._rule_groups, self._font_path)
+            groups = self._rule_models(export_only=True)
             issues = validate_rule_groups(groups)
         except (TypeError, ValueError) as error:
             issues = [str(error)]
         if issues:
             self.rule_diagnostic.setText("ตรวจสอบก่อนเริ่ม: " + " | ".join(issues[:3]))
             return
-        group = self._active_rule_group()
         branch = self._active_rule_branch()
         state = "เปิด" if group and group.get("enabled") else "ปิด"
         condition_count = len(branch.get("conditions", [])) if branch else 0
@@ -2090,7 +2189,7 @@ class MainWindow(QMainWindow):
                 self.queue_table.setItem(row, column, item)
             self.queue_table.item(row, 1).setData(Qt.ItemDataRole.UserRole, str(source))
             self.queue_table.item(row, 4).setData(Qt.ItemDataRole.UserRole, 0)
-        self._update_queue_summary()
+        self._refresh_batch_readiness()
         self._reset_batch_progress()
         self._update_pipeline()
 
@@ -2099,17 +2198,13 @@ class MainWindow(QMainWindow):
             return
         output_text = self.batch_output_folder.text().strip()
         if not output_text:
-            self._pending_batch_jobs = []
-            self._batch_readiness_reason = "missing_output"
-            self.start_batch_action.setEnabled(False)
+            self._clear_queue_destinations()
             self._update_output_folder_button()
             self._update_pipeline("เลือก Output Folder ก่อนเริ่มงาน")
             return
         output = Path(output_text)
         if not self._is_valid_output_folder(output):
-            self._pending_batch_jobs = []
-            self._batch_readiness_reason = "missing_output"
-            self.start_batch_action.setEnabled(False)
+            self._clear_queue_destinations()
             self._update_output_folder_button()
             self.statusBar().showMessage(f"Output Folder ไม่ถูกต้อง: {output}")
             self._update_pipeline("Output Folder ไม่ถูกต้อง")
@@ -2132,11 +2227,18 @@ class MainWindow(QMainWindow):
             return
         self._apply_output_folder(Path(folder), "Output Folder พร้อมแล้ว")
 
+    def _clear_queue_destinations(self) -> None:
+        """Forget old destinations so files never go to a folder no longer on screen."""
+        for row in range(self.queue_table.rowCount()):
+            item = self.queue_table.item(row, 3)
+            item.setText("—")
+            item.setToolTip("")
+            item.setData(Qt.ItemDataRole.UserRole, None)
+        self._refresh_batch_readiness()
+
     def _apply_output_folder(self, output: Path, summary: str) -> None:
         if output_is_inside_input(self._input_root, output):
-            self._pending_batch_jobs = []
-            self._batch_readiness_reason = "missing_output"
-            self.start_batch_action.setEnabled(False)
+            self._clear_queue_destinations()
             self._update_output_folder_button()
             self.statusBar().showMessage("Output Folder ต้องไม่อยู่ภายใน Input Folder")
             self._update_pipeline("Output Folder ซ้อนอยู่ใน Input Folder")
@@ -2191,7 +2293,15 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "page_filter_keyword"):
             return
         enabled = self.page_filter_enabled.isChecked()
+        self.page_choice.show_expression(self.page_filter_ranges.text() if enabled else "")
         self.page_filter_keyword.setEnabled(enabled)
+        usable = enabled and not self.page_filter_regex.isChecked()
+        self.near_words_button.setEnabled(
+            usable and bool(self.page_filter_keyword.text().strip())
+        )
+        self.page_filter_words_label.setText(
+            self._accepted_words_text(self._page_filter_words if usable else ())
+        )
         self.page_filter_ranges.setEnabled(enabled)
         self.page_filter_regex.setEnabled(enabled)
         self.page_filter_min.setEnabled(enabled)
@@ -2211,6 +2321,294 @@ class MainWindow(QMainWindow):
             return
         if hasattr(self, "queue_table"):
             self._refresh_batch_readiness()
+
+    def _page_filter_keyword_changed(self) -> None:
+        self._page_filter_words = ()  # They were confirmed for another word.
+        self._page_filter_changed()
+
+    @staticmethod
+    def _accepted_words_text(words: tuple[str, ...] | list[str]) -> str:
+        return f"นับรวมคำเหล่านี้ด้วย: {', '.join(words)}" if words else ""
+
+    def _find_page_filter_near_words(self) -> None:
+        error = self._page_filter_error()
+        rule = self._page_text_rule() or page_text_rule_from_options(
+            **self._page_filter_settings()
+        )
+        if error or rule is None:
+            self.page_filter_result.setText(error or "ใส่คำค้นก่อน")
+            return
+        words = self._choose_near_words(
+            rule.keyword, rule.page_ranges, rule.matches_count, self._page_filter_words
+        )
+        if words is not None and words != self._page_filter_words:
+            self._page_filter_words = words
+            self._page_filter_changed()
+
+    def _find_condition_near_words(self) -> None:
+        group = self._active_rule_group()
+        condition = self._active_rule_condition()
+        if group is None or condition is None:
+            return
+        try:
+            model = next(
+                item
+                for rule_group in self._rule_models()
+                for branch in rule_group.branches
+                for item in branch.conditions
+                if item.id == condition["id"]
+            )
+            parse_page_ranges(str(group.get("page_ranges", "")))
+        except (StopIteration, ValueError) as error:
+            self.rule_diagnostic.setText(f"ตรวจสอบก่อนเริ่ม: {error}")
+            return
+        words = self._choose_near_words(
+            model.keyword,
+            str(group.get("page_ranges", "")),
+            model.matches_count,
+            model.accepted_words,
+            show_effect=model.scope is RuleScope.PAGE,
+        )
+        if words is None or words == model.accepted_words:
+            return
+        if words:
+            condition["accepted_words"] = list(words)
+        else:
+            condition.pop("accepted_words", None)
+        self._rule_controls_changed()
+
+    def _choose_near_words(
+        self,
+        keyword: str,
+        page_ranges: str,
+        matches_count: Callable[[int], bool],
+        accepted: tuple[str, ...],
+        *,
+        show_effect: bool = True,
+    ) -> tuple[str, ...] | None:
+        """Scan the queued PDFs; return the confirmed words, or None when cancelled."""
+        title = "หาคำใกล้เคียง"
+        if not allowed_errors(keyword):
+            QMessageBox.information(
+                self, title, "คำค้นสั้นเกินไป คำสั้นคล้ายกับคำอื่นได้ง่าย จึงหาได้ตั้งแต่ 4 ตัวอักษรขึ้นไป"
+            )
+            return None
+        sources = [path for path in self._queue_sources() if path.suffix.lower() == ".pdf"]
+        if not sources and self._pdf_path is not None:
+            sources = [self._pdf_path]
+        if not sources:
+            QMessageBox.information(self, title, "เพิ่มหรือเปิด PDF ก่อน")
+            return None
+        scan = NearMatchScan(keyword, matches_count, accepted=accepted)
+        ranges = parse_page_ranges(page_ranges)
+        unreadable: list[str] = []
+        has_text = False
+        # PyMuPDF is not thread-safe and the preview uses it, so stay on the UI thread.
+        progress = QProgressDialog("กำลังอ่าน PDF...", "ยกเลิก", 0, len(sources), self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        try:
+            for index, source in enumerate(sources):
+                progress.setLabelText(f"กำลังอ่าน {source.name}")
+                progress.setValue(index)
+                try:
+                    with fitz.open(source) as document:
+                        for number, page in enumerate(document, 1):
+                            if number % 20 == 0:
+                                QApplication.processEvents()
+                            if progress.wasCanceled():
+                                return None
+                            if page_in_ranges(number, ranges, document.page_count):
+                                text = page.get_text("text")
+                                has_text = has_text or bool(text.strip())
+                                scan.add_page(source.name, number, text)
+                except (RuntimeError, ValueError, OSError):
+                    unreadable.append(source.name)
+        finally:
+            progress.close()
+            progress.deleteLater()
+        note = f" ({len(sources)} ไฟล์)"
+        if unreadable:
+            note += f" อ่านไม่ได้ {len(unreadable)} ไฟล์: {', '.join(unreadable[:3])}"
+        if not has_text:
+            note += "\nไม่พบข้อความใน PDF อาจเป็นไฟล์สแกน จึงค้นคำไม่ได้"
+        dialog = NearWordsDialog(
+            scan,
+            keyword=keyword,
+            note=note,
+            show_effect=show_effect,
+            ai_model=None if self._preferences.ai_mode == "off" else self._preferences.ai_model,
+            ai_allowed=self._preferences.ai_send_words,
+            parent=self,
+        )
+        confirmed = dialog.exec() == NearWordsDialog.DialogCode.Accepted
+        words = dialog.selected_words() if confirmed else None
+        dialog.deleteLater()
+        return words
+
+    def _page_choice_selected(self, expression: str) -> None:
+        if expression == CUSTOM_PAGES:
+            self.page_filter_enabled.setChecked(True)
+            # The box may still hold a listed choice, which would switch the combo back.
+            self.page_choice.setCurrentIndex(self.page_choice.findData(CUSTOM_PAGES))
+            self.page_filter_ranges.setFocus()
+            self.page_filter_ranges.selectAll()
+            return
+        self.page_filter_ranges.setText(expression)
+        self.page_filter_enabled.setChecked(
+            bool(expression)
+            or (
+                self.page_filter_enabled.isChecked()
+                and bool(self.page_filter_keyword.text().strip())
+            )
+        )
+
+    def _rule_page_choice_selected(self, expression: str) -> None:
+        if expression == CUSTOM_PAGES:
+            self.rule_page_ranges.setFocus()
+            self.rule_page_ranges.selectAll()
+            return
+        self.rule_page_ranges.setText(expression)
+        self._rule_controls_changed()
+
+    def _update_ai_controls(self) -> None:
+        for button in (self.page_filter_ai_button, self.rule_ai_button):
+            button.setVisible(self._preferences.ai_mode != "off")
+
+    def _open_ai_settings(self) -> None:
+        dialog = AiSettingsDialog(
+            mode=self._preferences.ai_mode,
+            model=self._preferences.ai_model,
+            send_words=self._preferences.ai_send_words,
+            parent=self,
+        )
+        if dialog.exec() != AiSettingsDialog.DialogCode.Accepted:
+            return
+        self._preferences.ai_mode = dialog.ai_mode
+        self._preferences.ai_model = dialog.model_id
+        self._preferences.ai_send_words = dialog.send_words.isChecked()
+        self._update_ai_controls()
+        try:
+            save_preferences(self._preferences)
+        except OSError as error:
+            QMessageBox.warning(self, "บันทึกการตั้งค่า AI ไม่สำเร็จ", str(error))
+
+    def _open_rule_assistant(self) -> None:
+        dialog = RuleAssistantDialog(
+            mode=self._preferences.ai_mode,
+            model=self._preferences.ai_model,
+            page_texts=self._preview_page_texts,
+            apply_note=self._proposal_note,
+            parent=self,
+        )
+        if dialog.exec() == RuleAssistantDialog.DialogCode.Accepted and dialog.proposal:
+            self._apply_rule_proposal(dialog.proposal)
+        dialog.deleteLater()
+
+    def _preview_page_texts(self) -> list[str]:
+        if self._pdf_path is None:
+            return []
+        with fitz.open(self._pdf_path) as document:
+            return [page.get_text("text") for page in document]
+
+    def _proposal_note(self, proposal: RuleProposal) -> str:
+        """Say what applying will replace and what is still left to set up."""
+        if self._rule_groups:
+            return (
+                "จะเพิ่มเป็น Rule Group ใหม่ที่ยังไม่มี Text/Logo กฎเดิมยังอยู่ครบ "
+                "หลังกดใช้ ให้เพิ่ม Text/Logo ในแท็บ Layers"
+            )
+        if proposal.fits_page_filter:
+            return "จะแทนที่ตัวกรองหน้าเดิม และใช้กับ Text/Logo ที่มีอยู่"
+        if len(proposal.branches) > 1:
+            return (
+                "Text/Logo ที่มีอยู่จะใช้กับข้อ 1 ส่วนข้ออื่นยังว่าง "
+                "หลังกดใช้ ให้เลือกแต่ละข้อแล้วเพิ่ม Text/Logo ในแท็บ Layers"
+            )
+        return "จะสร้างเป็น Rule Group และใช้กับ Text/Logo ที่มีอยู่"
+
+    def _apply_rule_proposal(self, proposal: RuleProposal) -> None:
+        if not self._rule_groups and proposal.fits_page_filter:
+            condition = proposal.branches[0].conditions[0] if proposal.branches else None
+            maximum = condition.max_occurrences if condition else None
+            self._apply_page_filter_settings(
+                {
+                    "enabled": condition is not None or bool(proposal.page_ranges),
+                    "keyword": condition.keyword if condition else "",
+                    "use_regex": bool(condition and condition.use_regex),
+                    "min_occurrences": condition.min_occurrences if condition else 0,
+                    "max_occurrences": 0 if maximum is None else maximum,
+                    "page_ranges": proposal.page_ranges,
+                }
+            )
+            self.main_tabs.setCurrentIndex(1)
+            self.batch_tabs.setCurrentIndex(1)
+            self.statusBar().showMessage("ตั้งตัวกรองหน้าตามที่เสนอแล้ว")
+            return
+        layers = [] if self._rule_groups else deepcopy(self._overlays)
+        if not self._rule_groups:
+            self._legacy_overlays = self._overlays
+        branches: list[dict[str, Any]] = []
+        for branch in proposal.branches:
+            conditions = []
+            for condition in branch.conditions:
+                item = self._new_condition(
+                    keyword=condition.keyword,
+                    use_regex=condition.use_regex,
+                    scope=condition.scope.value,
+                )
+                item.update(
+                    negate=condition.negate,
+                    min_occurrences=condition.min_occurrences,
+                    max_occurrences=condition.max_occurrences,
+                )
+                item["name"] = self._condition_summary(item)
+                conditions.append(item)
+            branches.append(self._proposal_branch(branch.name, branches, conditions))
+            branches[-1]["condition_logic"] = branch.condition_logic.value
+        if not branches:
+            branches.append(self._proposal_branch("หน้าที่เลือก", branches, []))
+        branches[0]["overlays"] = layers
+        group = {
+            "id": self._new_rule_id("rule", [item["id"] for item in self._rule_groups]),
+            "name": f"AI {len(self._rule_groups) + 1}",
+            "enabled": True,
+            "keyword": "",
+            "use_regex": False,
+            "case_sensitive": False,
+            "page_ranges": proposal.page_ranges,
+            "scope": "page",
+            "branches": branches,
+        }
+        self._rule_groups.append(group)
+        self._active_rule_group_id = group["id"]
+        self._active_rule_branch_id = branches[0]["id"]
+        conditions = branches[0]["conditions"]
+        self._active_condition_id = conditions[0]["id"] if conditions else None
+        self._rebuild_rule_controls()
+        self._activate_rule_branch()
+        self.main_tabs.setCurrentIndex(0)
+        self.rule_layer_tabs.setCurrentIndex(0)
+        self.statusBar().showMessage("เพิ่ม Rule Group ตามที่ AI เสนอแล้ว")
+
+    def _proposal_branch(
+        self,
+        name: str,
+        existing: list[dict[str, Any]],
+        conditions: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        first = conditions[0] if conditions else {"min_occurrences": 0, "max_occurrences": 0}
+        return {
+            "id": self._new_rule_id("branch", [item["id"] for item in existing]),
+            "name": name,
+            "enabled": True,
+            "is_else": not conditions,
+            "min_occurrences": first["min_occurrences"],
+            "max_occurrences": first["max_occurrences"],
+            "condition_logic": "all",
+            "conditions": conditions,
+            "overlays": [],
+        }
 
     def _test_page_filter_on_current_file(self) -> None:
         if not self.page_filter_enabled.isChecked():
@@ -2307,7 +2705,7 @@ class MainWindow(QMainWindow):
         if not self._rule_groups:
             return None
         try:
-            issues = blocking_rule_issues(self._rule_models())
+            issues = blocking_rule_issues(self._rule_models(export_only=True))
         except (TypeError, ValueError) as error:
             return str(error)
         return issues[0] if issues else None
@@ -2322,6 +2720,7 @@ class MainWindow(QMainWindow):
             max_occurrences=self.page_filter_max.value(),
             use_regex=self.page_filter_regex.isChecked(),
             page_ranges=self.page_filter_ranges.text(),
+            accepted_words=self._page_filter_words,
         )
 
     def _open_output_folder_preference_changed(self, checked: bool) -> None:
@@ -2427,12 +2826,23 @@ class MainWindow(QMainWindow):
             recursive=self.recursive_input.isChecked(),
             max_depth=max_depth,
         )
+        found = len(sources)
+        sources = [
+            source
+            for source in sources
+            if not is_stamped_output(source, self._config.output_suffix)
+        ]
+        self._skipped_stamped_count = found - len(sources)
         if not sources:
             self._pending_batch_jobs = []
             self._populate_queue([])
             self.start_batch_action.setEnabled(False)
-            self.statusBar().showMessage("ไม่พบ PDF/Image ใน Input Folder")
-            self._update_pipeline("ไม่พบไฟล์ที่รองรับ")
+            if found:
+                self.statusBar().showMessage(f"ทั้ง {found} ไฟล์ใน Folder นี้ประทับแล้ว")
+                self._update_pipeline("ไม่มีไฟล์ใหม่ให้ประทับ")
+            else:
+                self.statusBar().showMessage("ไม่พบ PDF/Image ใน Input Folder")
+                self._update_pipeline("ไม่พบไฟล์ที่รองรับ")
             return
         self._input_root = input_root
         self._preferences.pdf_folder = input_root
@@ -2493,12 +2903,16 @@ class MainWindow(QMainWindow):
             has_effective_overlay=self._has_effective_overlay(),
             rule_error=rule_error,
         )
-        self._batch_readiness_reason = readiness.reason
+        reason = readiness.reason
+        if reason == "missing_jobs" and self.queue_table.rowCount():
+            # Files are queued but none has a destination yet.
+            reason = "missing_output"
+        self._batch_readiness_reason = reason
         self.start_batch_action.setEnabled(readiness.can_start)
         start_message = (
             f"เริ่มไม่ได้: {rule_error}"
-            if readiness.reason == "invalid_rules" and rule_error
-            else blocked_start_message(readiness.reason)
+            if reason == "invalid_rules" and rule_error
+            else blocked_start_message(reason)
         )
         self.start_batch_action.setToolTip(start_message)
         self.start_batch_action.setStatusTip(start_message)
@@ -2617,6 +3031,7 @@ class MainWindow(QMainWindow):
         self.queue_table.setRowCount(0)
         self._pending_batch_jobs.clear()
         self._input_root = None
+        self._skipped_stamped_count = 0
         self._refresh_batch_readiness()
         self._update_queue_summary()
         self._update_pipeline("ล้าง Queue แล้ว")
@@ -2653,8 +3068,10 @@ class MainWindow(QMainWindow):
             for path in dialog.selectedFiles()
             if Path(path).suffix.lower() in SUPPORTED_INPUT_SUFFIXES
         ]
+        sources = self._confirm_stamped_sources(sources)
         if not sources:
             return
+        self._skipped_stamped_count = 0
         self._input_root = None
         self._preferences.pdf_folder = sources[0].parent
         save_preferences(self._preferences)
@@ -2699,6 +3116,31 @@ class MainWindow(QMainWindow):
             f"พร้อมเริ่ม Batch: {len(sources)} ไฟล์ → {output_path} | กด Start Batch"
         )
         self._update_pipeline("พร้อมเริ่ม Batch")
+
+    def _confirm_stamped_sources(self, sources: list[Path]) -> list[Path]:
+        """Ask before stamping files that are already outputs of this app."""
+        suffix = self._config.output_suffix
+        stamped = [source for source in sources if is_stamped_output(source, suffix)]
+        if not stamped:
+            return sources
+        names = "\n".join(source.name for source in stamped[:8])
+        if len(stamped) > 8:
+            names += f"\n… และอีก {len(stamped) - 8} ไฟล์"
+        answer = QMessageBox.question(
+            self,
+            "มีไฟล์ที่ประทับแล้ว",
+            f"ไฟล์ต่อไปนี้ประทับแล้ว ถ้าทำอีกครั้ง Text/Logo จะซ้อนกัน:\n{names}\n\n"
+            "ต้องการข้ามไฟล์เหล่านี้หรือไม่? (กด No เพื่อประทับซ้ำ)",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer == QMessageBox.StandardButton.No:
+            return sources
+        if answer != QMessageBox.StandardButton.Yes:
+            return []
+        return [source for source in sources if source not in stamped]
 
     def _load_source(self, source_path: Path, preview_overlays: bool = True) -> None:
         if source_path.suffix.lower() in SUPPORTED_IMAGE_SUFFIXES:
@@ -2784,7 +3226,13 @@ class MainWindow(QMainWindow):
         self._select_overlay_by_id(item["id"])
         if self._rule_groups:
             self._rebuild_rule_controls(preserve_selection=True)
+        self._overlay_content_changed()
         self._update_pipeline()
+
+    def _overlay_content_changed(self) -> None:
+        """Re-evaluate the start button after layers gain or lose exportable content."""
+        self._update_rule_diagnostic()
+        self._refresh_batch_readiness()
 
     def _save_overlay_settings(self) -> None:
         if not self._has_any_settings():
@@ -2991,6 +3439,7 @@ class MainWindow(QMainWindow):
             "min_occurrences": self.page_filter_min.value(),
             "max_occurrences": self.page_filter_max.value(),
             "page_ranges": self.page_filter_ranges.text(),
+            **({"accepted_words": self._page_filter_words} if self._page_filter_words else {}),
         }
 
     def _apply_page_filter_settings(self, settings: dict[str, Any]) -> None:
@@ -3015,6 +3464,7 @@ class MainWindow(QMainWindow):
             self.page_filter_max.value() or 100,
         )
         self.page_filter_ranges.setText(str(settings.get("page_ranges", "")))
+        self._page_filter_words = tuple(settings.get("accepted_words") or ())
         for control in controls:
             control.blockSignals(False)
         self._page_filter_changed()
@@ -3060,8 +3510,21 @@ class MainWindow(QMainWindow):
             for overlay in branch.get("overlays", [])
         ]
 
-    def _rule_models(self) -> list[Any]:
-        return rule_groups_to_models(self._rule_groups, self._font_path)
+    @staticmethod
+    def _rule_group_is_executable(group: dict[str, Any]) -> bool:
+        return bool(group.get("enabled", True)) and any(
+            branch.get("enabled", True)
+            and has_effective_overlay(branch.get("overlays", []))
+            for branch in group.get("branches", [])
+        )
+
+    def _rule_models(self, *, export_only: bool = False) -> list[Any]:
+        groups = (
+            [group for group in self._rule_groups if self._rule_group_is_executable(group)]
+            if export_only
+            else self._rule_groups
+        )
+        return rule_groups_to_models(groups, self._font_path)
 
     def _show_about_dev(self) -> None:
         QMessageBox.about(self, "About Dev", self._about_dev_text())
@@ -3304,6 +3767,7 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         position = self.position.currentData()
+        had_content = has_effective_overlay([item])
         item.update(
             text=self.text_input.text(), position=Position(str(position)),
             font=self.font.currentText(), font_size=self.font_size.value(),
@@ -3313,6 +3777,8 @@ class MainWindow(QMainWindow):
         )
         self.opacity_label.setText(f"{self.opacity.value()}%")
         self._refresh_preview()
+        if has_effective_overlay([item]) != had_content:
+            self._overlay_content_changed()
 
     def _preset_position_changed(self, _value: Any = None) -> None:
         if self._updating_properties:
@@ -3458,6 +3924,7 @@ class MainWindow(QMainWindow):
             item["asset_path"] = path
             self.logo_value.setText(path)
             self._refresh_preview()
+            self._overlay_content_changed()
 
     def _choose_color(self) -> None:
         item = self._selected_model()
@@ -3494,6 +3961,9 @@ class MainWindow(QMainWindow):
         self._start_export(jobs)
 
     def _start_pending_batch(self) -> None:
+        if self.batch_output_folder.isModified():
+            # A toolbar click does not take focus, so a typed path may not be applied yet.
+            self._batch_output_text_changed()
         self._refresh_batch_readiness()
         if not self._pending_batch_jobs:
             return
@@ -3510,7 +3980,7 @@ class MainWindow(QMainWindow):
         output_root = Path(output_text) if output_text else jobs[0][1].parent
         specs = self._to_specs()
         page_text_rule = self._page_text_rule()
-        rule_groups = self._rule_models() if self._rule_groups else None
+        rule_groups = self._rule_models(export_only=True) if self._rule_groups else None
         preflight = preflight_batch_export(
             jobs=jobs,
             input_root=self._input_root,
@@ -3536,6 +4006,7 @@ class MainWindow(QMainWindow):
             self._refresh_batch_readiness()
             return False
         self._last_export_jobs = jobs
+        self._stamp_reports = {}
         self._stop_requested = False
         for source, _destination in jobs:
             row = self._queue_row_for_source(str(source))
@@ -3568,6 +4039,7 @@ class MainWindow(QMainWindow):
         self._worker.file_failed.connect(
             lambda name, error: self._show_file_error(name, error)
         )
+        self._worker.file_stamped.connect(self._record_stamp_report)
         self._worker.file_updated.connect(self._update_queue_file)
         self._worker.file_progress.connect(self._update_queue_progress)
         self._worker.finished.connect(self._export_finished)
@@ -3597,7 +4069,25 @@ class MainWindow(QMainWindow):
             self._open_finished_output_folder()
         self._update_pipeline("เสร็จสิ้น — ตรวจ Output ได้แล้ว")
         self._capture_results(message)
-        QMessageBox.information(self, "เสร็จสิ้น", message)
+        details = "\n".join([message, *self._unstamped_notes()])
+        if any(not report.stamped_pages for report in self._stamp_reports.values()):
+            QMessageBox.warning(self, "มีไฟล์ที่ไม่ได้ประทับเลย", details)
+        else:
+            # Skipped pages are often intended by the page filter, so only list them.
+            QMessageBox.information(self, "เสร็จสิ้น", details)
+
+    def _record_stamp_report(self, source_key: str, report: StampReport) -> None:
+        self._stamp_reports[source_key] = report
+
+    def _unstamped_notes(self) -> list[str]:
+        notes = [
+            f"{Path(source).name}: {stamp_report_text(report)}"
+            for source, report in self._stamp_reports.items()
+            if report.unstamped_pages
+        ]
+        if len(notes) > 8:
+            notes = [*notes[:8], f"… และอีก {len(notes) - 8} ไฟล์ (ดูในแท็บผลลัพธ์)"]
+        return notes
 
     @staticmethod
     def _is_successful_finish_message(message: str) -> bool:
@@ -3681,6 +4171,7 @@ class MainWindow(QMainWindow):
         if self._rule_groups:
             self._rebuild_rule_controls(preserve_selection=True)
         self._refresh_preview()
+        self._overlay_content_changed()
         self._update_pipeline()
 
     def _zoom_preview_in(self) -> None:
@@ -3766,6 +4257,7 @@ class MainWindow(QMainWindow):
                 page_text=page_text,
                 page_number=self._preview_page_index + 1,
                 document_text=document_text,
+                page_count=self._document.page_count if self._document is not None else 1,
             )
             matched = next(
                 (branch.name for branch in model.branches if branch.id == match.branch_id),

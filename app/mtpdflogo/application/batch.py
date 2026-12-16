@@ -74,6 +74,11 @@ def discover_supported_files(
     )
 
 
+def is_stamped_output(path: Path, suffix: str) -> bool:
+    """Return True when the file name shows it is an earlier output of this app."""
+    return bool(suffix) and path.stem.endswith(suffix)
+
+
 def _within_depth(path: Path, root: Path, max_depth: int | None) -> bool:
     if max_depth is None:
         return True
