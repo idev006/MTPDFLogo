@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from mtpdflogo.config.portable_paths import from_saved, to_saved
+from mtpdflogo.config.resources import program_folder
 
 MAX_RECENT_SETTINGS = 10
 AI_MODES = ("auto", "on", "off")
@@ -40,11 +42,8 @@ class UserPreferences:
 
 
 def preferences_path() -> Path:
-    if os.name == "nt":
-        base = Path(os.environ.get("APPDATA", Path.home()))
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return base / "MTPDFLogo" / "preferences.toml"
+    """Return the file in the program's own ``settings`` folder, which git ignores."""
+    return program_folder() / "settings" / "preferences.toml"
 
 
 def load_preferences(path: Path | None = None) -> UserPreferences:
@@ -61,14 +60,12 @@ def load_preferences(path: Path | None = None) -> UserPreferences:
     recent = data.get("recent", {})
     ai = data.get("ai", {})
     return UserPreferences(
-        pdf_folder=Path(paths["pdf_folder"]) if paths.get("pdf_folder") else None,
-        output_folder=Path(paths["output_folder"]) if paths.get("output_folder") else None,
-        settings_folder=Path(paths["settings_folder"]) if paths.get("settings_folder") else None,
-        default_settings_file=(
-            Path(paths["default_settings_file"]) if paths.get("default_settings_file") else None
-        ),
+        pdf_folder=_load_path(paths.get("pdf_folder")),
+        output_folder=_load_path(paths.get("output_folder")),
+        settings_folder=_load_path(paths.get("settings_folder")),
+        default_settings_file=_load_path(paths.get("default_settings_file")),
         recent_settings_files=[
-            Path(value) for value in recent.get("settings_files", []) if value
+            found for value in recent.get("settings_files", []) if (found := _load_path(value))
         ][:MAX_RECENT_SETTINGS],
         open_output_folder_on_finish=bool(
             behavior.get("open_output_folder_on_finish", False)
@@ -86,6 +83,15 @@ def load_preferences(path: Path | None = None) -> UserPreferences:
     )
 
 
+def _load_path(saved: Any) -> Path | None:
+    return Path(from_saved(str(saved), program_folder())) if saved else None
+
+
+def _quoted_path(path: Path | None) -> str:
+    saved = to_saved(str(path), program_folder()) if path else ""
+    return json.dumps(saved, ensure_ascii=False)
+
+
 def _ai_mode(ai: dict[str, Any]) -> str:
     if ai.get("mode") in AI_MODES:
         return str(ai["mode"])
@@ -95,18 +101,8 @@ def _ai_mode(ai: dict[str, Any]) -> str:
 def save_preferences(preferences: UserPreferences, path: Path | None = None) -> None:
     path = path or preferences_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    pdf_folder = json.dumps(str(preferences.pdf_folder) if preferences.pdf_folder else "")
-    output_folder = json.dumps(
-        str(preferences.output_folder) if preferences.output_folder else ""
-    )
-    settings_folder = json.dumps(
-        str(preferences.settings_folder) if preferences.settings_folder else ""
-    )
-    default_settings_file = json.dumps(
-        str(preferences.default_settings_file) if preferences.default_settings_file else ""
-    )
     recent_settings_files = ", ".join(
-        json.dumps(str(path), ensure_ascii=False)
+        _quoted_path(path)
         for path in preferences.recent_settings_files[:MAX_RECENT_SETTINGS]
     )
     with tempfile.NamedTemporaryFile(
@@ -115,10 +111,10 @@ def save_preferences(preferences: UserPreferences, path: Path | None = None) -> 
         temporary_path = Path(temporary.name)
         temporary.write(
             "[paths]\n"
-            f"pdf_folder = {pdf_folder}\n"
-            f"output_folder = {output_folder}\n"
-            f"settings_folder = {settings_folder}\n"
-            f"default_settings_file = {default_settings_file}\n"
+            f"pdf_folder = {_quoted_path(preferences.pdf_folder)}\n"
+            f"output_folder = {_quoted_path(preferences.output_folder)}\n"
+            f"settings_folder = {_quoted_path(preferences.settings_folder)}\n"
+            f"default_settings_file = {_quoted_path(preferences.default_settings_file)}\n"
             "\n[recent]\n"
             f"settings_files = [{recent_settings_files}]\n"
             "\n[behavior]\n"

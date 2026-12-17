@@ -14,7 +14,6 @@ from mtpdflogo.infrastructure.openrouter_client import (
     OpenRouterError,
 )
 from mtpdflogo.infrastructure.secret_store import delete_api_key, load_api_key, save_api_key
-from mtpdflogo.presentation import main_window as main_window_module
 from mtpdflogo.presentation.ai_dialogs import AiSettingsDialog, RuleAssistantDialog
 from mtpdflogo.presentation.background_task import run_in_background
 from mtpdflogo.presentation.main_window import MainWindow
@@ -91,7 +90,9 @@ def test_rule_group_page_choice_is_saved_in_the_group(window: MainWindow) -> Non
     assert combo.currentData() == "!last"
 
 
-def test_ai_is_off_and_hidden_until_enabled(window: MainWindow, monkeypatch) -> None:
+def test_ai_is_off_and_hidden_until_enabled(
+    window: MainWindow, monkeypatch, isolated_preferences
+) -> None:
     assert window.page_filter_ai_button.isHidden() and window.rule_ai_button.isHidden()
 
     def accept(dialog: AiSettingsDialog) -> int:
@@ -106,8 +107,7 @@ def test_ai_is_off_and_hidden_until_enabled(window: MainWindow, monkeypatch) -> 
     assert not window.page_filter_ai_button.isHidden() and not window.rule_ai_button.isHidden()
     saved = load_preferences()
     assert saved.ai_mode == "on" and saved.ai_model == "maker/model"
-    folder = Path(main_window_module.os.environ["APPDATA"])
-    assert all(b"secret-key" not in item.read_bytes() for item in folder.rglob("*.toml"))
+    assert b"secret-key" not in isolated_preferences.read_bytes()
 
 
 def test_settings_need_a_key_and_a_model_only_when_enabled(qtbot, isolated_api_key) -> None:

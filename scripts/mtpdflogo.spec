@@ -1,7 +1,7 @@
-# PyInstaller spec: run from the repository root with the project .venv.
+# PyInstaller spec for the portable folder; build-portable.bat runs it.
 from pathlib import Path
 
-project_root = Path(SPECPATH).parent.parent
+project_root = Path(SPECPATH).parent
 app_root = project_root / "app"
 resource_root = app_root / "mtpdflogo" / "resources"
 
@@ -25,13 +25,14 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
-    name="mtpdflogo",
+    exclude_binaries=True,
+    name="MTPDFLogo",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
 )
+# One folder, not one file: nothing is unpacked to the computer's temporary folder.
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="MTPDFLogo")

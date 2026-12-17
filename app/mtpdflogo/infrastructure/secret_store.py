@@ -7,19 +7,16 @@ The Windows variable of the same name is never read: other programs may keep ano
 from __future__ import annotations
 
 import re
-import sys
 from pathlib import Path
 
-from mtpdflogo.config.resources import runtime_root
+from mtpdflogo.config.resources import program_folder
 
 API_KEY_NAME = "OPENROUTER_API_KEY"
 _KEY_LINE = re.compile(rf"\s*(?:export\s+)?{API_KEY_NAME}\s*=(.*)")
 
 
 def env_path() -> Path:
-    # A packaged exe unpacks its resources to a temporary folder, so use the exe's folder.
-    root = Path(sys.executable).parent if getattr(sys, "frozen", False) else runtime_root()
-    return root / ".env"
+    return program_folder() / ".env"
 
 
 def load_api_key(path: Path | None = None) -> str:

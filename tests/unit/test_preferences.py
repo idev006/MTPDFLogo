@@ -1,7 +1,67 @@
 from pathlib import Path
 
 import pytest
-from mtpdflogo.config.preferences import UserPreferences, load_preferences, save_preferences
+from mtpdflogo.config import portable_paths
+from mtpdflogo.config import preferences as preferences_module
+from mtpdflogo.config.job_options import job_lines, load_job
+
+# conftest replaces the module's function; this is the real one.
+from mtpdflogo.config.preferences import (
+    UserPreferences,
+    load_preferences,
+    preferences_path,
+    save_preferences,
+)
+
+
+def test_file_is_in_the_program_folder_but_not_in_git_or_the_installer() -> None:
+    root = Path(__file__).resolve().parents[2]
+    assert preferences_path() == root / "settings" / "preferences.toml"
+    assert "/settings/" in (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "DIR%settings" not in (root / "build.bat").read_text(encoding="utf-8")
+
+
+def test_paths_follow_the_program_when_its_folder_moves(tmp_path: Path, monkeypatch) -> None:
+    first, second, elsewhere = tmp_path / "first", tmp_path / "ที่ใหม่", tmp_path / "elsewhere"
+    monkeypatch.setattr(preferences_module, "program_folder", lambda: first)
+    monkeypatch.setattr(portable_paths, "program_folder", lambda: first)
+    path = first / "settings" / "preferences.toml"
+    save_preferences(
+        UserPreferences(
+            pdf_folder=elsewhere,
+            output_folder=first / "ผลลัพธ์",
+            recent_settings_files=[first / "settings" / "a.toml", elsewhere / "b.toml"],
+        ),
+        path,
+    )
+    assert "first" not in path.read_text(encoding="utf-8")
+    first.rename(second)
+    monkeypatch.setattr(preferences_module, "program_folder", lambda: second)
+    moved = load_preferences(second / "settings" / "preferences.toml")
+    assert moved.pdf_folder == elsewhere and moved.output_folder == second / "ผลลัพธ์"
+    assert moved.recent_settings_files == [second / "settings" / "a.toml", elsewhere / "b.toml"]
+
+
+def test_job_folders_follow_the_settings_file(tmp_path: Path, monkeypatch) -> None:
+    program = tmp_path / "program"
+    monkeypatch.setattr(portable_paths, "program_folder", lambda: program)
+    preset = program / "settings" / "job.toml"
+    preset.parent.mkdir(parents=True)
+    job = {
+        "input_folder": str(program / "เข้า"),
+        "output_folder": str(tmp_path / "elsewhere"),
+        "recursive": True,
+        "max_depth": 3,
+        "preserve_structure": True,
+    }
+    preset.write_text("\n".join(job_lines(preset, job)), encoding="utf-8")
+    assert 'input_folder = "../เข้า"' in preset.read_text(encoding="utf-8")
+    assert load_job(preset) == job
+    moved = tmp_path / "moved"
+    program.rename(moved)
+    loaded = load_job(moved / "settings" / "job.toml")
+    assert loaded["input_folder"] == str(moved / "เข้า")
+    assert loaded["output_folder"] == str(tmp_path / "elsewhere")
 
 
 def test_preferences_round_trip_as_toml(tmp_path: Path) -> None:

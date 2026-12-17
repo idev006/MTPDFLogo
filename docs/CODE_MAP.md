@@ -155,7 +155,8 @@ sequenceDiagram
 
 ### `config/` — ไฟล์ตั้งค่า
 - `loader.py`, `resources.py` — ค่าของโปรแกรม, ที่อยู่ฟอนต์และ config ทั้งแบบ source และ PyInstaller
-- `preferences.py` — ค่าของผู้ใช้ที่ `%APPDATA%\MTPDFLogo\preferences.toml`
+- `preferences.py` — ค่าของผู้ใช้ที่ `settings/preferences.toml` ในโฟลเดอร์โปรแกรม
+- `portable_paths.py` — เก็บที่อยู่ในโฟลเดอร์โปรแกรมหรือข้างไฟล์ Settings แบบสัมพัทธ์ เพื่อให้ย้ายโฟลเดอร์ได้
 - `overlay_preset.py`, `rule_preset.py` — ไฟล์ Settings สองรูปแบบ แยกด้วย `is_rule_preset`
 
 ### `presentation/` — หน้าจอ

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 
@@ -43,6 +45,20 @@ def no_unsaved_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     from mtpdflogo.presentation.main_window import MainWindow
 
     monkeypatch.setattr(MainWindow, "_ask_unsaved", lambda _self: "discard")
+
+
+@pytest.fixture(autouse=True)
+def isolated_preferences(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Keep tests away from the user's own settings."""
+    from mtpdflogo.config import preferences
+    from mtpdflogo.presentation import main_window
+
+    path = tmp_path_factory.mktemp("program") / "settings" / "preferences.toml"
+    monkeypatch.setattr(preferences, "preferences_path", lambda: path)
+    monkeypatch.setattr(main_window, "preferences_path", lambda: path)
+    return path
 
 
 @pytest.fixture(autouse=True)

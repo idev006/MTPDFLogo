@@ -126,6 +126,7 @@ from mtpdflogo.config import (
     load_page_filter_options,
     load_preferences,
     load_rule_preset,
+    preferences_path,
     save_overlay_preset,
     save_preferences,
     save_rule_preset,
@@ -3892,7 +3893,12 @@ class MainWindow(QMainWindow):
         folder = self._preferences.settings_folder
         if folder and folder.exists() and folder.is_dir():
             return folder
-        return Path.home()
+        folder = preferences_path().parent
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return Path.home()
+        return folder
 
     def _update_recent_settings_control(self) -> None:
         if not hasattr(self, "recent_settings"):

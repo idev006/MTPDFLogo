@@ -72,7 +72,7 @@ def save_rule_preset(
                 lines.extend(_condition_lines(condition))
             for index, overlay in enumerate(branch.get("overlays", []), 1):
                 lines.extend(_overlay_lines(path, overlay, index))
-    lines.extend(job_lines(job))
+    lines.extend(job_lines(path, job))
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".tmp", dir=path.parent, delete=False
     ) as temporary:

@@ -106,7 +106,7 @@ def save_overlay_preset(
                 "",
             ]
         )
-    lines.extend(job_lines(job))
+    lines.extend(job_lines(path, job))
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".tmp", dir=path.parent, delete=False
     ) as temporary:

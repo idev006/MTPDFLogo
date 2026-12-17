@@ -837,12 +837,15 @@ def test_invalid_loaded_settings_keeps_settings_folder(qtbot, tmp_path, monkeypa
     assert window._preferences.settings_folder == remembered
 
 
-def test_missing_settings_folder_falls_back_to_home(qtbot, tmp_path) -> None:
+def test_missing_settings_folder_falls_back_to_the_program(
+    qtbot, tmp_path, isolated_preferences
+) -> None:
     window = MainWindow()
     qtbot.addWidget(window)
     window._preferences.settings_folder = tmp_path / "missing"
 
-    assert window._settings_initial_folder() == Path.home()
+    assert window._settings_initial_folder() == isolated_preferences.parent
+    assert isolated_preferences.parent.is_dir()
 
 
 def test_pasted_output_folder_updates_queue_and_start_button(qtbot, tmp_path) -> None:
