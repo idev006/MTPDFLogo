@@ -110,7 +110,7 @@ class AiSettingsDialog(NetworkDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("ตั้งค่า AI")
+        self.setWindowTitle("ตั้งค่า OpenRouter (AI)")
         self.setMinimumWidth(560)
         self._prices: dict[str, str] = {}
         self._busy = False
@@ -161,7 +161,7 @@ class AiSettingsDialog(NetworkDialog):
         self.price = QLabel()
         form.addRow("ราคา", self.price)
         self.test_button = QPushButton("ทดสอบการเชื่อมต่อ")
-        self.test_button.setToolTip("ถามโมเดลสั้น ๆ หนึ่งครั้ง อาจใช้เครดิตเล็กน้อย")
+        self.test_button.setToolTip("ตรวจ key และตรวจว่าโมเดลยังเปิดให้บริการ ไม่เสียค่าใช้จ่าย")
         self.test_button.clicked.connect(self._test_connection)
         form.addRow("", self.test_button)
         self.send_words = QCheckBox("อนุญาตให้ส่งคำใกล้เคียงที่พบในเอกสารไปถาม AI")
@@ -186,7 +186,7 @@ class AiSettingsDialog(NetworkDialog):
         self.api_key.textChanged.connect(lambda _text: self.status.clear())
         self.model.editTextChanged.connect(lambda _text: self.status.clear())
         self._wheel_guard = WheelGuard(self)
-        self._has_key = self._read_key() != ""
+        self._saved_key = self._read_key()
         self._refresh()
         self._show_price()
 
@@ -212,13 +212,20 @@ class AiSettingsDialog(NetworkDialog):
     def _refresh(self) -> None:
         self.options.setEnabled(self.ai_mode != "off" and not self._busy)
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(not self._busy)
-        self.delete_key_button.setEnabled(self._has_key)
+        self.delete_key_button.setEnabled(bool(self._saved_key))
+        # Four characters of a very short value would give most of it away.
+        ending = f" (ลงท้าย {self._saved_key[-4:]})" if len(self._saved_key) >= 12 else ""
         self.api_key.setPlaceholderText(
-            "มี key อยู่แล้ว — ใส่ใหม่เฉพาะเมื่อต้องการเปลี่ยน" if self._has_key else "sk-or-..."
+            f"มี key อยู่แล้ว{ending} — เว้นว่างเพื่อใช้ตัวเดิม" if self._saved_key else "sk-or-..."
         )
 
     def _show_price(self) -> None:
-        self.price.setText(self._prices.get(self.model_id, "โหลดรายชื่อเพื่อดูราคา"))
+        self.price.setText(
+            self._prices.get(
+                self.model_id,
+                "ไม่มีในรายชื่อที่ใช้ได้" if self._prices and self.model_id else "โหลดรายชื่อเพื่อดูราคา",
+            )
+        )
 
     def _load_models(self) -> None:
         self.status.setText("กำลังโหลดรายชื่อโมเดล...")
@@ -226,14 +233,14 @@ class AiSettingsDialog(NetworkDialog):
 
     def _models_loaded(self, models: list[ModelInfo]) -> None:
         current = self.model_id
-        self._prices = {model.id: model.price_text for model in models}
+        self._prices = {model.id: model.summary for model in models}
         self.model.blockSignals(True)
         self.model.clear()
         for model in models:
             self.model.addItem(model.id)
             self.model.setItemData(
                 self.model.count() - 1,
-                f"{model.name}\n{model.price_text}",
+                f"{model.name}\n{model.summary}",
                 Qt.ItemDataRole.ToolTipRole,
             )
         completer = QCompleter(self.model.model(), self.model)
@@ -244,33 +251,36 @@ class AiSettingsDialog(NetworkDialog):
         self.model.setEditText(current)
         self.model.blockSignals(False)
         self._show_price()
-        self.status.setText(f"พบ {len(models)} โมเดลที่ใช้ได้ — พิมพ์บางส่วนของชื่อเพื่อค้นหา")
+        self.status.setText(
+            self._missing_model_text()
+            or f"พบ {len(models)} โมเดลที่ใช้ได้ — พิมพ์บางส่วนของชื่อเพื่อค้นหา"
+        )
+
+    def _missing_model_text(self) -> str:
+        """Say that the chosen model is gone; the program never picks another one itself."""
+        if not self.model_id or self.model_id in self._prices:
+            return ""
+        return f"โมเดล {self.model_id} ไม่มีในรายชื่อที่ใช้ได้แล้ว เลือกโมเดลใหม่จากรายการ"
 
     def _test_connection(self) -> None:
         key = self.api_key.text().strip() or self._read_key()
-        model = self.model_id
-        if not key or not model:
+        if not key or not self.model_id:
             self.status.setText("ใส่ API key และเลือกโมเดลก่อนทดสอบ")
             return
 
-        def work() -> None:
+        def work() -> list[ModelInfo]:
             client = OpenRouterClient(key)
             client.check_key()
-            client.complete_json(
-                model=model,
-                system="Answer with JSON.",
-                user='Reply with "ok" set to true.',
-                schema_name="connection_test",
-                schema={
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["ok"],
-                    "properties": {"ok": {"type": "boolean"}},
-                },
-            )
+            return client.list_models()
 
         self.status.setText("กำลังทดสอบ...")
-        self._start(work, lambda _result: self.status.setText("เชื่อมต่อได้ โมเดลนี้พร้อมใช้"))
+        self._start(work, self._connection_tested)
+
+    def _connection_tested(self, models: list[ModelInfo]) -> None:
+        self._models_loaded(models)
+        self.status.setText(
+            self._missing_model_text() or "เชื่อมต่อได้ key ใช้ได้ และโมเดลนี้ยังเปิดให้บริการ"
+        )
 
     def _delete_key(self) -> None:
         answer = QMessageBox.question(
@@ -288,18 +298,14 @@ class AiSettingsDialog(NetworkDialog):
             self.status.setText(f"ลบ API key ไม่สำเร็จ: {error}")
             return
         self.api_key.clear()
-        self._has_key = self._read_key() != ""
-        self.status.setText(
-            "ลบ key ที่บันทึกไว้แล้ว แต่ยังพบ key ในตัวแปรของเครื่อง (OPENROUTER_API_KEY)"
-            if self._has_key
-            else "ลบ API key แล้ว"
-        )
+        self._saved_key = ""
+        self.status.setText("ลบ API key แล้ว")
         self._refresh()
 
     def _save(self) -> None:
         key = self.api_key.text().strip()
         if self.ai_mode == "on":  # Auto also works alone, for the sentences it understands.
-            if not key and not self._has_key:
+            if not key and not self._saved_key:
                 self.status.setText("ใส่ API key ก่อนเลือก Use AI")
                 return
             if not self.model_id:
@@ -413,7 +419,9 @@ class RuleAssistantDialog(NetworkDialog):
             return
         if not key or not model:
             hint = 'ลองใส่คำค้นใน "..." หรือ' if self._mode == "auto" else "ให้"
-            self.status.setText(f"ยังถาม AI ไม่ได้ {hint}ใส่ API key และเลือกโมเดลในเมนูตั้งค่า AI")
+            self.status.setText(
+                f"ยังถาม AI ไม่ได้ {hint}ใส่ API key และเลือกโมเดลในเมนูตั้งค่า OpenRouter"
+            )
             return
 
         def work() -> RuleProposal:

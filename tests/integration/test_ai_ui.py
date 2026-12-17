@@ -7,16 +7,18 @@ import pytest
 from mtpdflogo.application.rule_assistant import parse_proposal
 from mtpdflogo.config.preferences import load_preferences
 from mtpdflogo.domain.models import OverlayType
+from mtpdflogo.infrastructure import secret_store
 from mtpdflogo.infrastructure.openrouter_client import (
     ModelInfo,
     OpenRouterClient,
     OpenRouterError,
 )
+from mtpdflogo.infrastructure.secret_store import delete_api_key, load_api_key, save_api_key
 from mtpdflogo.presentation import main_window as main_window_module
 from mtpdflogo.presentation.ai_dialogs import AiSettingsDialog, RuleAssistantDialog
 from mtpdflogo.presentation.background_task import run_in_background
 from mtpdflogo.presentation.main_window import MainWindow
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 CONTAINS = {
     "keyword": "STAMP",
@@ -128,7 +130,10 @@ def test_settings_need_a_key_and_a_model_only_when_enabled(qtbot, isolated_api_k
 
 
 def test_loading_models_keeps_the_choice_and_shows_price(qtbot, monkeypatch) -> None:
-    models = [ModelInfo("a/one", "One", 1.0, 2.0), ModelInfo("b/two", "Two", 0.0, 0.0)]
+    models = [
+        ModelInfo("a/one", "One", 1.0, 2.0, "2999-12-31"),
+        ModelInfo("b/two", "Two", 0.0, 0.0),
+    ]
     monkeypatch.setattr(OpenRouterClient, "list_models", lambda _self: models)
     dialog = AiSettingsDialog(mode="on", model="b/two")
     qtbot.addWidget(dialog)
@@ -136,7 +141,11 @@ def test_loading_models_keeps_the_choice_and_shows_price(qtbot, monkeypatch) -> 
     qtbot.waitUntil(lambda: dialog.model.count() == 2)
     assert dialog.model_id == "b/two" and dialog.price.text() == "ฟรี"
     dialog.model.setEditText("a/one")
-    assert "$1 / $2" in dialog.price.text()
+    assert "$1 / $2" in dialog.price.text() and "2999-12-31" in dialog.price.text()
+    dialog.model.setEditText("old/gone")
+    dialog.load_models_button.click()
+    qtbot.waitUntil(lambda: "เลือกโมเดลใหม่" in dialog.status.text())
+    assert dialog.model_id == "old/gone"  # Never replaced without the user.
 
 
 def test_connection_test_reports_failure_then_success(qtbot, monkeypatch) -> None:
@@ -149,14 +158,71 @@ def test_connection_test_reports_failure_then_success(qtbot, monkeypatch) -> Non
         raise OpenRouterError("key ใช้ไม่ได้")
 
     monkeypatch.setattr(OpenRouterClient, "check_key", refuse)
-    monkeypatch.setattr(OpenRouterClient, "complete_json", lambda _self, **_kwargs: {"ok": True})
+    asked: list[dict] = []
+    monkeypatch.setattr(OpenRouterClient, "complete_json", lambda _self, **kw: asked.append(kw))
+    models = [ModelInfo("a/one", "One", 1.0, 2.0)]
+    monkeypatch.setattr(OpenRouterClient, "list_models", lambda _self: models)
     dialog.api_key.setText("typed-key")
     dialog.test_button.click()
     qtbot.waitUntil(lambda: dialog.status.text() == "key ใช้ไม่ได้")
     monkeypatch.setattr(OpenRouterClient, "check_key", lambda _self: None)
     dialog.test_button.click()
-    qtbot.waitUntil(lambda: "พร้อมใช้" in dialog.status.text())
-    dialog.delete_key_button.click()
+    qtbot.waitUntil(lambda: "เชื่อมต่อได้" in dialog.status.text())
+    dialog.model.setEditText("old/gone")
+    dialog.test_button.click()
+    qtbot.waitUntil(lambda: "เลือกโมเดลใหม่" in dialog.status.text())
+    assert not asked  # Testing must not cost anything.
+
+
+def test_settings_use_only_this_programs_env_file(qtbot, window, tmp_path, monkeypatch) -> None:
+    path = tmp_path / "program" / ".env"
+    path.parent.mkdir()
+    path.write_text("OTHER=1\n", encoding="utf-8")
+    monkeypatch.setattr(secret_store, "env_path", lambda: path)
+    for function in (load_api_key, save_api_key, delete_api_key):
+        monkeypatch.setattr(secret_store, function.__name__, function)
+    monkeypatch.setenv(secret_store.API_KEY_NAME, "key-of-another-program")
+    assistant = _assistant(window)
+    assistant.request.setPlainText("หน้าสำคัญ")
+    assistant.ask_button.click()
+    assert "ใส่ API key" in assistant.status.text()
+
+    dialog = AiSettingsDialog(mode="on", model="a/one")
+    qtbot.addWidget(dialog)
+    assert not dialog.delete_key_button.isEnabled()
+    dialog.api_key.setText("own-secret-key-9876")
+    dialog._save()
+    assert path.read_text(encoding="utf-8") == "OTHER=1\nOPENROUTER_API_KEY=own-secret-key-9876\n"
+
+    again = AiSettingsDialog(mode="on", model="a/one")
+    qtbot.addWidget(again)
+    hint = again.api_key.placeholderText()
+    assert "9876" in hint and "key-9876" not in hint and not again.api_key.text()
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    again.delete_key_button.click()
+    assert path.read_text(encoding="utf-8") == "OTHER=1\n"
+    assert not again.delete_key_button.isEnabled() and "ลบ API key แล้ว" in again.status.text()
+
+
+def test_nothing_is_requested_while_ai_is_off(qtbot, window, monkeypatch, isolated_api_key) -> None:
+    isolated_api_key["key"] = "key"
+    requests: list[str] = []
+    monkeypatch.setattr(
+        OpenRouterClient, "_request", lambda _self, path, *_args, **_kwargs: requests.append(path)
+    )
+    assert window._preferences.ai_mode == "off"
+    window._preferences.ai_model = "a/one"
+    opened: list[object] = []
+    monkeypatch.setattr(RuleAssistantDialog, "exec", lambda dialog: opened.append(dialog))
+    window.page_filter_ai_button.click()
+    window._open_rule_assistant()
+    assert not opened
+    dialog = AiSettingsDialog(mode="off", model="a/one")
+    qtbot.addWidget(dialog)
+    dialog.load_models_button.click()
+    dialog.test_button.click()
+    qtbot.wait(50)
+    assert not requests
 
 
 def _assistant(window: MainWindow, mode: str = "on") -> RuleAssistantDialog:

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-
 import pytest
 
 
@@ -49,16 +47,16 @@ def no_unsaved_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def isolated_api_key(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """Keep tests away from the real .env and environment key."""
-    from mtpdflogo.infrastructure import secret_store
+    """Keep tests away from the real .env, the Windows key and the real service."""
+    from mtpdflogo.infrastructure import openrouter_client, secret_store
 
+    def no_network(*_args: object) -> None:
+        raise AssertionError("a test tried to reach the real OpenRouter")
+
+    monkeypatch.setattr(openrouter_client._QuickHTTPSHandler, "https_open", no_network)
     saved: dict[str, str] = {}
     monkeypatch.delenv(secret_store.API_KEY_NAME, raising=False)
-    monkeypatch.setattr(
-        secret_store,
-        "load_api_key",
-        lambda: saved.get("key") or os.environ.get(secret_store.API_KEY_NAME, ""),
-    )
+    monkeypatch.setattr(secret_store, "load_api_key", lambda: saved.get("key", ""))
     monkeypatch.setattr(secret_store, "save_api_key", lambda value: saved.update(key=value))
     monkeypatch.setattr(secret_store, "delete_api_key", lambda: saved.pop("key", None))
     return saved

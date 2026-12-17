@@ -35,6 +35,7 @@ def test_bad_items_never_become_a_recommendation() -> None:
     assert len(result["a"].reason) == 120
 
 
-def test_unusable_answer_is_an_error() -> None:
+@pytest.mark.parametrize("words", ["same", [], ["junk"]])
+def test_unusable_or_empty_answer_is_an_error(words: object) -> None:
     with pytest.raises(AssistantError):
-        parse_judgements({"words": "same"}, ["a"])
+        parse_judgements({"words": words}, ["a"])

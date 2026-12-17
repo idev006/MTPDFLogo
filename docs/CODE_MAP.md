@@ -42,7 +42,7 @@ flowchart TD
 | คำไทยเพี้ยน, วิธีนับคำ | `text_matching.normalize_text`, `count_words` |
 | หาคำใกล้เคียงให้ผู้ใช้ยืนยัน | `MainWindow._choose_near_words` → `near_matches.NearMatchScan` → `NearWordsDialog` |
 | AI ช่วยดูคำใกล้เคียง | `NearWordsDialog._ask_ai` → `word_judge.parse_judgements` |
-| ตั้งค่า AI, เลือกโมเดล | `MainWindow._open_ai_settings` → `AiSettingsDialog` |
+| ตั้งค่า OpenRouter (AI), เลือกโมเดล | `MainWindow._open_ai_settings` → `AiSettingsDialog` |
 | AI ช่วยตั้งเงื่อนไข | `RuleAssistantDialog` → `rule_assistant.parse_proposal` → `MainWindow._apply_rule_proposal` |
 | ชื่อไฟล์และโฟลเดอร์ปลายทาง | `batch.build_jobs` |
 | ข้ามไฟล์ที่ประทับแล้ว | `batch.is_stamped_output`, `MainWindow._confirm_stamped_sources` |
@@ -151,7 +151,7 @@ sequenceDiagram
 - `pdf/overlay_service.py` — วาดลง PDF ด้วย PyMuPDF ข้อความถูกแปลงเป็นภาพก่อนเพื่อให้ภาษาไทยถูกต้อง
 - `image_overlay_service.py` — วาดลง PNG/JPG ด้วย Pillow
 - `openrouter_client.py` — จุดเดียวในโปรแกรมที่ต่ออินเทอร์เน็ต ใช้ `urllib` ไม่มี dependency เพิ่ม
-- `secret_store.py` — อ่านและเขียน API key ใน `.env`
+- `secret_store.py` — อ่านและเขียน API key ใน `.env` ที่เดียว ไม่อ่านตัวแปรของ Windows
 
 ### `config/` — ไฟล์ตั้งค่า
 - `loader.py`, `resources.py` — ค่าของโปรแกรม, ที่อยู่ฟอนต์และ config ทั้งแบบ source และ PyInstaller
@@ -161,7 +161,7 @@ sequenceDiagram
 ### `presentation/` — หน้าจอ
 - `main_window.py` — หน้าจอเกือบทั้งหมด (ดูหัวข้อถัดไป)
 - `qt_export_worker.py` — ตัวเชื่อม `ExportEngine` กับ Qt signal
-- `ai_dialogs.py` — หน้าตั้งค่า AI และผู้ช่วยตั้งเงื่อนไข เรียกเน็ตใน thread แยก และทิ้งคำตอบเมื่อปิดหน้าต่าง
+- `ai_dialogs.py` — หน้าตั้งค่า OpenRouter และผู้ช่วยตั้งเงื่อนไข เรียกเน็ตใน thread แยก และทิ้งคำตอบเมื่อปิดหน้าต่าง
 - `background_task.py` — รันงานที่รอนานใน thread แยก และพัก garbage collector ระหว่างนั้น เพราะการลบ widget นอก UI thread ทำให้โปรแกรม crash
 - `near_words_dialog.py` — ตารางให้ผู้ใช้ติ๊กคำใกล้เคียงที่จะนับรวม และปุ่มให้ AI ช่วยดู
 - `page_range_combo.py` — dropdown เลือกหน้าแบบง่าย

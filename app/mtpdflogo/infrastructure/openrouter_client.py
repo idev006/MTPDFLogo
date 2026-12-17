@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 BASE_URL = "https://openrouter.ai/api/v1"
@@ -17,16 +19,20 @@ _CONNECT_SECONDS = 10.0  # For each address of the server.
 
 _STATUS_MESSAGES = {
     400: "โมเดลนี้ไม่รับคำขอแบบที่โปรแกรมใช้ ลองเลือกโมเดลอื่น",
-    401: "API key ไม่ถูกต้องหรือถูกปิดใช้งาน",
-    402: "เครดิต OpenRouter ไม่พอ",
-    403: "OpenRouter ไม่อนุญาตคำขอนี้ (สิทธิ์หรือวงเงินของ key)",
-    404: "ไม่พบโมเดลนี้ หรือไม่มีผู้ให้บริการที่ตรงเงื่อนไขความเป็นส่วนตัว ลองเลือกโมเดลอื่น",
+    401: "API key ไม่ถูกต้องหรือถูกยกเลิก ใส่ key ใหม่ในเมนูตั้งค่า OpenRouter",
+    402: "เครดิต OpenRouter หมดหรือไม่พอ เติมเครดิตในบัญชี OpenRouter แล้วลองใหม่",
+    403: "OpenRouter ไม่อนุญาตคำขอนี้ ตรวจสิทธิ์และวงเงินของ key ในบัญชี OpenRouter",
+    404: (
+        "โมเดลนี้ใช้ไม่ได้แล้ว หรือไม่มีผู้ให้บริการที่ตรงเงื่อนไขความเป็นส่วนตัว "
+        "เลือกโมเดลใหม่ในเมนูตั้งค่า OpenRouter"
+    ),
     408: "โมเดลตอบช้าเกินไป ลองใหม่อีกครั้ง",
-    429: "มีการใช้งานถี่เกินไป รอสักครู่แล้วลองใหม่",
+    429: "เรียกเกินจำนวนหรือบริการไม่ว่าง รอสักครู่แล้วลองใหม่",
     502: "โมเดลขัดข้องชั่วคราว ลองใหม่หรือเลือกโมเดลอื่น",
     503: "ไม่มีผู้ให้บริการที่พร้อมสำหรับโมเดลนี้ ลองเลือกโมเดลอื่น",
     504: "โมเดลตอบช้าเกินไป ลองใหม่อีกครั้ง",
 }
+_EMPTY_ANSWER = "โมเดลไม่ได้ส่งคำตอบกลับมา ลองใหม่หรือเลือกโมเดลอื่น"
 
 
 class OpenRouterError(RuntimeError):
@@ -39,6 +45,7 @@ class ModelInfo:
     name: str
     input_price: float | None
     output_price: float | None
+    expires: str = ""  # ISO date on which OpenRouter stops serving the model.
 
     @property
     def price_text(self) -> str:
@@ -47,6 +54,12 @@ class ModelInfo:
         if self.input_price == 0 and self.output_price == 0:
             return "ฟรี"
         return f"${self.input_price:g} / ${self.output_price:g} ต่อล้าน token (เข้า/ออก)"
+
+    @property
+    def summary(self) -> str:
+        if not self.expires:
+            return self.price_text
+        return f"{self.price_text} — เลิกให้บริการ {self.expires}"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -108,7 +121,7 @@ class OpenRouterClient:
         )
         models = []
         for item in data.get("data") or []:
-            if isinstance(item, dict) and item.get("id"):
+            if isinstance(item, dict) and item.get("id") and _usable(item):
                 pricing = item.get("pricing") or {}
                 models.append(
                     ModelInfo(
@@ -116,6 +129,7 @@ class OpenRouterClient:
                         name=str(item.get("name") or item["id"]),
                         input_price=_per_million(pricing.get("prompt")),
                         output_price=_per_million(pricing.get("completion")),
+                        expires=str(item.get("expiration_date") or "")[:10],
                     )
                 )
         if not models:
@@ -123,7 +137,8 @@ class OpenRouterClient:
         return sorted(models, key=lambda model: model.name.casefold())
 
     def check_key(self) -> None:
-        self._request("/key")
+        if not isinstance(self._request("/key").get("data"), dict):
+            raise OpenRouterError("OpenRouter ไม่ได้ส่งผลตรวจ key กลับมา ลองใหม่อีกครั้ง")
 
     def complete_json(
         self,
@@ -153,17 +168,23 @@ class OpenRouterClient:
                 "stream": False,
             },
         )
+        if not response.get("choices"):
+            raise OpenRouterError(_EMPTY_ANSWER)
         try:
             choice = response["choices"][0]
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
-            raise OpenRouterError("โมเดลตอบกลับมาในรูปแบบที่อ่านไม่ได้") from error
+            raise OpenRouterError("โมเดลตอบในรูปแบบที่อ่านไม่ได้ ลองใหม่หรือเลือกโมเดลอื่น") from error
         if choice.get("finish_reason") == "length":
             raise OpenRouterError("โมเดลตอบไม่จบ ลองเลือกโมเดลอื่น")
+        if content is None or not str(content).strip():
+            raise OpenRouterError(_EMPTY_ANSWER)
         try:
             answer = json.loads(content)
         except (TypeError, ValueError) as error:
             raise OpenRouterError("โมเดลตอบไม่ตรงรูปแบบ ลองใหม่หรือเลือกโมเดลอื่น") from error
+        if answer == {}:
+            raise OpenRouterError(_EMPTY_ANSWER)
         if not isinstance(answer, dict):
             raise OpenRouterError("โมเดลตอบไม่ตรงรูปแบบ ลองใหม่หรือเลือกโมเดลอื่น")
         return answer
@@ -189,7 +210,7 @@ class OpenRouterClient:
                 detail = _decode(error.read(_MAX_RESPONSE_BYTES)).get("error")
             except (OSError, http.client.HTTPException, OpenRouterError):
                 detail = None
-            raise _api_error(error.code, detail) from error
+            raise self._api_error(error.code, detail) from error
         except TimeoutError as error:
             raise OpenRouterError(_STATUS_MESSAGES[408]) from error
         except (OSError, http.client.HTTPException) as error:
@@ -202,26 +223,38 @@ class OpenRouterClient:
         detail = data.get("error") or (first.get("error") if isinstance(first, dict) else None)
         if detail:
             code = detail.get("code") if isinstance(detail, dict) else None
-            raise _api_error(code, detail)
+            raise self._api_error(code, detail)
         return data
+
+    def _api_error(self, code: Any, detail: Any) -> OpenRouterError:
+        message = _STATUS_MESSAGES.get(code) if isinstance(code, int) else None
+        message = message or "OpenRouter ทำคำขอไม่สำเร็จ ลองใหม่ภายหลัง"
+        original = str(detail.get("message") or "") if isinstance(detail, dict) else ""
+        # The server's own words may quote the key it was sent.
+        if self._api_key:
+            original = original.replace(self._api_key, "***")
+        original = re.sub(r"sk-or-[\w-]+", "***", original)
+        suffix = f"\n\nรายละเอียด ({code}): {original[:300]}" if original else f" ({code})"
+        return OpenRouterError(message + suffix)
 
 
 def _decode(raw: bytes) -> dict[str, Any]:
     try:
         data = json.loads(raw)
     except ValueError as error:
-        raise OpenRouterError("OpenRouter ตอบกลับมาในรูปแบบที่อ่านไม่ได้") from error
+        raise OpenRouterError("OpenRouter ตอบกลับมาในรูปแบบที่อ่านไม่ได้ ลองใหม่อีกครั้ง") from error
     if not isinstance(data, dict):
-        raise OpenRouterError("OpenRouter ตอบกลับมาในรูปแบบที่อ่านไม่ได้")
+        raise OpenRouterError("OpenRouter ตอบกลับมาในรูปแบบที่อ่านไม่ได้ ลองใหม่อีกครั้ง")
     return data
 
 
-def _api_error(code: Any, detail: Any) -> OpenRouterError:
-    message = _STATUS_MESSAGES.get(code) if isinstance(code, int) else None
-    message = message or "OpenRouter ทำคำขอไม่สำเร็จ"
-    original = str(detail.get("message") or "") if isinstance(detail, dict) else ""
-    suffix = f"\n\nรายละเอียด ({code}): {original[:300]}" if original else f" ({code})"
-    return OpenRouterError(message + suffix)
+def _usable(item: dict[str, Any]) -> bool:
+    """Keep models that read and write text and have not been retired."""
+    kinds = item.get("architecture") or {}
+    if any("text" not in (kinds.get(f"{way}_modalities") or []) for way in ("input", "output")):
+        return False
+    expires = str(item.get("expiration_date") or "")[:10]
+    return not expires or expires >= date.today().isoformat()
 
 
 def _per_million(value: Any) -> float | None:

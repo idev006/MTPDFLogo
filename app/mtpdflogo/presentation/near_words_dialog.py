@@ -101,7 +101,7 @@ class NearWordsDialog(NetworkDialog):
         self.ai_button.setVisible(ai_model is not None and bool(self._ai_words))
         self._set_busy(False)
         if not ai_allowed:
-            self.ai_button.setToolTip("เปิดก่อนที่เมนู ตั้งค่า AI: อนุญาตให้ส่งคำใกล้เคียงไปถาม AI")
+            self.ai_button.setToolTip("เปิดก่อนที่เมนู ตั้งค่า OpenRouter: อนุญาตให้ส่งคำใกล้เคียงไปถาม AI")
         ai_row = QHBoxLayout()
         ai_row.addWidget(self.ai_button)
         ai_row.addWidget(self.status, 1)
@@ -136,7 +136,7 @@ class NearWordsDialog(NetworkDialog):
             self.status.setText(f"อ่าน API key ไม่ได้: {error}")
             return
         if not key or not model:
-            self.status.setText("ใส่ API key และเลือกโมเดลในเมนูตั้งค่า AI ก่อน")
+            self.status.setText("ใส่ API key และเลือกโมเดลในเมนูตั้งค่า OpenRouter ก่อน")
             return
         if not self._confirm_sending(model, words):
             return

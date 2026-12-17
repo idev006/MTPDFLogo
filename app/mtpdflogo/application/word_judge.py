@@ -84,5 +84,7 @@ def parse_judgements(answer: dict[str, Any], words: Sequence[str]) -> dict[str, 
             found[number] = WordJudgement("unsure", "AI ตอบขัดกันเอง")
         else:
             found[number] = WordJudgement(verdict, reason)
+    if not found:
+        raise AssistantError("AI ไม่ได้ส่งคำตอบกลับมา ลองใหม่อีกครั้ง")
     missing = WordJudgement("unsure", "AI ไม่ได้ตอบคำนี้")
     return {word: found.get(number, missing) for number, word in enumerate(words, 1)}

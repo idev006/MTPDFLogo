@@ -1,6 +1,7 @@
 import json
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -59,12 +60,38 @@ def _ask(server: FakeServer) -> dict:
     )
 
 
+def _model(name: str, title: str, prompt: str, completion: str, **changes: object) -> dict:
+    return {
+        "id": name,
+        "name": title,
+        "pricing": {"prompt": prompt, "completion": completion},
+        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+        "expiration_date": None,
+    } | changes
+
+
+def test_only_current_text_models_are_listed(server: FakeServer) -> None:
+    image = {"input_modalities": ["text"], "output_modalities": ["image"]}
+    audio = {"input_modalities": ["audio"], "output_modalities": ["text"]}
+    server.body = {
+        "data": [
+            _model("a/image", "A", "0", "0", architecture=image),
+            _model("b/audio", "B", "0", "0", architecture=audio),
+            _model("c/gone", "C", "0", "0", expiration_date="2020-01-01"),
+            _model("d/leaving", "D", "0", "0", expiration_date="2999-12-31"),
+        ]
+    }
+    (model,) = OpenRouterClient(base_url=server.url).list_models()
+    assert model.id == "d/leaving"
+    assert model.summary == "ฟรี — เลิกให้บริการ 2999-12-31"
+
+
 def test_models_are_listed_without_sending_the_key(server: FakeServer) -> None:
     server.body = {
         "data": [
-            {"id": "b/two", "name": "Two", "pricing": {"prompt": "-1", "completion": "-1"}},
-            {"id": "a/free", "name": "Free", "pricing": {"prompt": "0", "completion": "0"}},
-            {"id": "c/one", "name": "One", "pricing": {"prompt": "2.5e-6", "completion": "1e-5"}},
+            _model("b/two", "Two", "-1", "-1"),
+            _model("a/free", "Free", "0", "0"),
+            _model("c/one", "One", "2.5e-6", "1e-5"),
         ]
     }
     models = OpenRouterClient(KEY, base_url=server.url).list_models()
@@ -90,12 +117,19 @@ def test_completion_forbids_providers_that_collect_data(server: FakeServer) -> N
 @pytest.mark.parametrize(
     ("status", "body", "expected"),
     [
-        (401, {"error": {"code": 401, "message": "bad"}}, "API key ไม่ถูกต้อง"),
-        (402, {"error": {"code": 402, "message": "credits"}}, "เครดิต"),
+        (401, {"error": {"code": 401, "message": "bad"}}, "ถูกยกเลิก ใส่ key ใหม่"),
+        (401, {"error": {"code": 401, "message": f"bad {KEY} sk-or-v1-other"}}, "ใส่ key ใหม่"),
+        (402, {"error": {"code": 402, "message": "credits"}}, "เติมเครดิต"),
+        (404, {"error": {"code": 404, "message": "gone"}}, "เลือกโมเดลใหม่"),
+        (429, {"error": {"code": 429, "message": "busy"}}, "รอสักครู่"),
         (500, b"<html>", "ทำคำขอไม่สำเร็จ"),
         (200, {"error": {"code": 502, "message": "down"}}, "โมเดลขัดข้อง"),
-        (200, {"choices": [{"error": {"code": 429, "message": "slow"}}]}, "ถี่เกินไป"),
-        (200, {"choices": []}, "อ่านไม่ได้"),
+        (200, {"choices": [{"error": {"code": 429, "message": "slow"}}]}, "เรียกเกินจำนวน"),
+        (200, {"choices": []}, "ไม่ได้ส่งคำตอบ"),
+        (200, {}, "ไม่ได้ส่งคำตอบ"),
+        (200, {"choices": [{"message": {"content": " "}}]}, "ไม่ได้ส่งคำตอบ"),
+        (200, {"choices": [{"message": {"content": "{}"}}]}, "ไม่ได้ส่งคำตอบ"),
+        (200, {"choices": ["x"]}, "อ่านไม่ได้"),
         (200, {"choices": [{"message": {"content": "hi"}}]}, "ไม่ตรงรูปแบบ"),
         (200, {"choices": [{"message": {"content": "[1]"}}]}, "ไม่ตรงรูปแบบ"),
         (200, {"choices": [{"message": {"content": None}, "finish_reason": "length"}]}, "ไม่จบ"),
@@ -108,7 +142,21 @@ def test_failures_become_readable_messages(
     server.status, server.body = status, body
     with pytest.raises(OpenRouterError, match=expected) as caught:
         _ask(server)
-    assert KEY not in str(caught.value)
+    assert KEY not in str(caught.value) and "sk-or-" not in str(caught.value)
+    assert len(server.requests) == 1  # A repeated request could be charged again.
+
+
+def test_an_empty_key_check_is_not_a_success(server: FakeServer) -> None:
+    with pytest.raises(OpenRouterError, match="ไม่ได้ส่งผลตรวจ"):
+        OpenRouterClient(KEY, base_url=server.url).check_key()
+    server.body = {"data": {"label": "x"}}
+    OpenRouterClient(KEY, base_url=server.url).check_key()
+
+
+def test_a_silent_server_times_out(server: FakeServer, monkeypatch) -> None:
+    monkeypatch.setattr(server.http.RequestHandlerClass, "do_GET", lambda _self: time.sleep(1))
+    with pytest.raises(OpenRouterError, match="ช้าเกินไป ลองใหม่"):
+        OpenRouterClient(KEY, base_url=server.url, timeout=0.2).check_key()
 
 
 def test_key_is_never_resent_to_a_redirect_target(server: FakeServer) -> None:

@@ -527,7 +527,7 @@ class MainWindow(QMainWindow):
             choice.triggered.connect(lambda _checked, mode=mode: self._set_startup_mode(mode))
             startup_group.addAction(choice)
             self.startup_actions[mode] = choice
-        settings_menu.addAction("ตั้งค่า AI...", self._open_ai_settings)
+        settings_menu.addAction("ตั้งค่า OpenRouter (AI)...", self._open_ai_settings)
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._update_ai_controls()
         central = QWidget()
@@ -2667,6 +2667,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "บันทึกการตั้งค่า AI ไม่สำเร็จ", str(error))
 
     def _open_rule_assistant(self) -> None:
+        if self._preferences.ai_mode == "off":
+            return
         dialog = RuleAssistantDialog(
             mode=self._preferences.ai_mode,
             model=self._preferences.ai_model,

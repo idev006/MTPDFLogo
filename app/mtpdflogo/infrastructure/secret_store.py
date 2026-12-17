@@ -1,11 +1,11 @@
 """Keep the OpenRouter API key in the ``.env`` file next to the program.
 
 ``.env`` is ignored by git and is not copied into the installer.
+The Windows variable of the same name is never read: other programs may keep another key there.
 """
 
 from __future__ import annotations
 
-import os
 import re
 import sys
 from pathlib import Path
@@ -23,12 +23,12 @@ def env_path() -> Path:
 
 
 def load_api_key(path: Path | None = None) -> str:
-    """Return the key from .env, then from the environment, then ""."""
+    """Return the key from .env, or "" when the file has none."""
     for line in _lines(path or env_path()):
         match = _KEY_LINE.match(line)
         if match and (value := match[1].strip().strip("\"'").strip()):
             return value
-    return os.environ.get(API_KEY_NAME, "").strip()
+    return ""
 
 
 def save_api_key(value: str, path: Path | None = None) -> None:
