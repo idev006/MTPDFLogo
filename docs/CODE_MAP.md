@@ -121,7 +121,7 @@ sequenceDiagram
 4. `export_policy.settings_fingerprint` **และ** `_rule_overlay_payload` ถ้าลืม โปรแกรมจะข้ามไฟล์ทั้งที่ค่าเปลี่ยนแล้ว
 5. ตัววาด PDF, ตัววาดรูปภาพ และ Preview
 
-ถ้าแก้ตัววาดจนค่าเดิมให้ผลต่างจากเดิม ให้เพิ่ม `export_policy.RENDERER_VERSION` ไม่อย่างนั้น resume จะข้ามไฟล์ที่วาดด้วยโค้ดเก่า และการวางรูปลง PDF ต้องผ่าน `_insert_upright` เพื่อให้ถูกต้องบนหน้าที่ถูกหมุน
+ถ้าแก้ตัววาดจนค่าเดิมให้ผลต่างจากเดิม ให้เพิ่ม `export_policy.RENDERER_VERSION` ไม่อย่างนั้น resume จะข้ามไฟล์ที่วาดด้วยโค้ดเก่า และการวางรูปลง PDF ต้องผ่าน `_insert_upright` เพื่อให้ถูกต้องบนหน้าที่ถูกหมุนหรือครอบ (crop)
 
 ## ไฟล์ทั้งหมด
 
@@ -166,6 +166,7 @@ sequenceDiagram
 - `background_task.py` — รันงานที่รอนานใน thread แยก และพัก garbage collector ระหว่างนั้น เพราะการลบ widget นอก UI thread ทำให้โปรแกรม crash
 - `near_words_dialog.py` — ตารางให้ผู้ใช้ติ๊กคำใกล้เคียงที่จะนับรวม และปุ่มให้ AI ช่วยดู
 - `page_range_combo.py` — dropdown เลือกหน้าแบบง่าย
+- `preview_cache.py` — จำหน้าและ Logo ที่ถอดรหัสแล้ว เพื่อไม่ต้องทำซ้ำทุกครั้งที่แก้ค่า
 - `progress_delegate.py` — แถบความคืบหน้าในตาราง
 - `resize_handle.py` — จุดลากปรับขนาดบน Preview
 
@@ -200,7 +201,7 @@ sequenceDiagram
 
 ## จุดที่ควรระวังหรือปรับปรุง
 
-1. **อย่าเปิดหรือย่อ Logo ซ้ำทุกหน้า** — `_apply_image` และ `physical_cache` ต้องเช็ก cache ก่อนเปิดไฟล์รูป Logo 3840×2160 ใช้เวลาประมาณ 0.3–0.6 วินาทีต่อครั้ง คุณสมบัติใหม่ที่เปลี่ยนหน้าตา Logo ต้องอยู่ใน `cache_key` ด้วย
+1. **อย่าเปิดหรือย่อ Logo ซ้ำทุกหน้า** — `_apply_image`, `text_cache` และ `physical_cache` (รวมถึง `PreviewCache` ในหน้าจอ) ต้องเช็ก cache ก่อนเปิดไฟล์รูป Logo 3840×2160 ใช้เวลาประมาณ 0.3–0.6 วินาทีต่อครั้ง คุณสมบัติใหม่ที่เปลี่ยนหน้าตา Logo ต้องอยู่ใน `cache_key` ด้วย
 2. **`main_window.py` ใหญ่เกินไป** — ถือทั้งสถานะ กฎ คิว Preview และ Export ส่วนที่น่าแยกก่อนคือตัวแก้ Rule Group และตัววาด Preview
 3. **เงื่อนไข resume เขียนซ้ำสองที่** — `is_resume_match` และใน `ExportEngine.run` ต้องแก้พร้อมกัน
 4. **เขียน/อ่าน Overlay ลง TOML ซ้ำสองที่** — `overlay_preset.py` และ `rule_preset.py`

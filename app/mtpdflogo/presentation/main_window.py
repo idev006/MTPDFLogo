@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
@@ -145,6 +146,7 @@ from mtpdflogo.infrastructure.pdf.overlay_service import (
 from mtpdflogo.presentation.ai_dialogs import AiSettingsDialog, RuleAssistantDialog
 from mtpdflogo.presentation.near_words_dialog import NearWordsDialog
 from mtpdflogo.presentation.page_range_combo import CUSTOM_PAGES, PageRangeCombo
+from mtpdflogo.presentation.preview_cache import PreviewCache, file_version
 from mtpdflogo.presentation.progress_delegate import (
     FileNameDelegate,
     ProgressDelegate,
@@ -153,6 +155,8 @@ from mtpdflogo.presentation.progress_delegate import (
 from mtpdflogo.presentation.qt_export_worker import ExportWorker
 from mtpdflogo.presentation.resize_handle import OverlayResizeHandle
 from mtpdflogo.presentation.wheel_guard import WheelGuard
+
+_COUNTED_AT_ONCE = 20  # Queue rows whose PDF is opened immediately to show its page count.
 
 PAGE_RANGE_HELP = (
     "เว้นว่าง = ทุกหน้า\n"
@@ -354,6 +358,19 @@ class MainWindow(QMainWindow):
         self._image_path: Path | None = None
         self._input_root: Path | None = None
         self._scene = QGraphicsScene(self)
+        self._page_cache = PreviewCache(4)
+        self._logo_cache = PreviewCache(4)  # Full-size pictures.
+        self._layer_cache = PreviewCache(8)
+        self._page_counts: dict[tuple[str, int, int], str] = {}
+        self._listed_sources: list[str] = []
+        self._uncounted_sources: deque[Path] = deque()
+        self._row_by_source: dict[str, int] = {}
+        self._summary_outdated = False
+        self._summary_timer = QTimer(self)
+        self._summary_timer.setSingleShot(True)
+        self._summary_timer.timeout.connect(self._update_outdated_summary)
+        self._count_timer = QTimer(self)
+        self._count_timer.timeout.connect(self._count_queued_pages)
         self._overlays: list[dict[str, Any]] = []
         self._legacy_overlays = self._overlays
         self._rule_groups: list[dict[str, Any]] = []
@@ -540,6 +557,9 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar(self))
         self.version_label = QLabel(_version_text())
+        self.preferences_warning = QLabel("จำค่าตั้งไม่ได้: โฟลเดอร์โปรแกรมเขียนไม่ได้")
+        self.preferences_warning.hide()
+        self.statusBar().addPermanentWidget(self.preferences_warning)
         self.statusBar().addPermanentWidget(self.version_label)
         self.statusBar().showMessage(
             "พร้อมใช้งาน — เลือก PDF/Image File(s) เพื่อเริ่ม; ลากเส้นแบ่งเพื่อปรับขนาด panel"
@@ -650,22 +670,30 @@ class MainWindow(QMainWindow):
                 summary = "รอเลือกไฟล์"
         self.pipeline_summary.setText(summary)
 
+    def _update_preview_files(self) -> None:
+        """Refill the file list only when the queue changed; progress never changes it."""
+        if not hasattr(self, "preview_file"):
+            return
+        sources = [
+            self.queue_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+            for row in range(self.queue_table.rowCount())
+        ]
+        self.preview_file.blockSignals(True)
+        if sources != self._listed_sources:
+            self._listed_sources = sources
+            self.preview_file.clear()
+            for source in sources:
+                self.preview_file.addItem(Path(source).name, source)
+        # Name the file that is really on screen, or none if it left the queue.
+        self._sync_preview_file()
+        self.preview_file.blockSignals(False)
+
     def _update_queue_summary(self) -> None:
         if not hasattr(self, "queue_summary"):
             return
         total = self.queue_table.rowCount()
         if hasattr(self, "main_tabs") and self.main_tabs.count() > 1:
             self.main_tabs.setTabText(1, f"ไฟล์และการประมวลผล ({total})")
-        if hasattr(self, "preview_file"):
-            self.preview_file.blockSignals(True)
-            self.preview_file.clear()
-            for source in self._queue_sources():
-                self.preview_file.addItem(source.name, str(source))
-            # Name the file that is really on screen, or none if it left the queue.
-            self.preview_file.setCurrentIndex(
-                self.preview_file.findData(str(self._source_path))
-            )
-            self.preview_file.blockSignals(False)
         skipped_note = (
             f" | ข้ามไฟล์ที่ประทับแล้ว {self._skipped_stamped_count} ไฟล์ "
             "(ถ้าต้องการใช้ ให้เพิ่มด้วยปุ่ม เลือกไฟล์)"
@@ -688,6 +716,7 @@ class MainWindow(QMainWindow):
                 output_ready=bool(self._pending_batch_jobs)
                 and self.start_batch_action.isEnabled(),
                 workers=workers,
+                detail=self._batch_block_detail,
                 readiness_reason=self._batch_readiness_reason,
             )
             + skipped_note
@@ -1449,6 +1478,8 @@ class MainWindow(QMainWindow):
     def _add_rule_group(self) -> None:
         if not self._rule_groups:
             self._legacy_overlays = self._overlays
+        # The first branch takes over the layers, or they would vanish from the job.
+        layers = [] if self._rule_groups else deepcopy(self._overlays)
         group_id = self._new_rule_id("rule", [item["id"] for item in self._rule_groups])
         branch_id = self._new_rule_id("branch", [])
         condition = self._new_condition(
@@ -1477,7 +1508,7 @@ class MainWindow(QMainWindow):
                     "max_occurrences": 3,
                     "condition_logic": "all",
                     "conditions": [condition],
-                    "overlays": [],
+                    "overlays": layers,
                 }
             ],
         }
@@ -1596,6 +1627,16 @@ class MainWindow(QMainWindow):
         branch = self._active_rule_branch()
         if group is None or branch is None:
             return
+        if branch["overlays"]:
+            answer = QMessageBox.question(
+                self,
+                "ลบ Branch?",
+                f"ลบ {branch['name']} พร้อม Text/Logo {len(branch['overlays'])} รายการหรือไม่?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         group["branches"] = [item for item in group["branches"] if item["id"] != branch["id"]]
         self._active_rule_branch_id = (
             group["branches"][0]["id"] if group["branches"] else None
@@ -2131,7 +2172,7 @@ class MainWindow(QMainWindow):
         self.preview_file.setToolTip("เลือกไฟล์ในคิวเพื่อดูตัวอย่างลายน้ำ")
         self.preview_file.activated.connect(self._select_preview_file)
         layout.addWidget(self.preview_file)
-        self.rule_preview_status = QLabel("โหมดเดิม — แสดง Overlay ชุดเดียว")
+        self.rule_preview_status = QLabel("ประทับทุกหน้า")
         self.rule_preview_status.setWordWrap(True)
         layout.addWidget(self.rule_preview_status)
         self._update_page_controls()
@@ -2330,6 +2371,7 @@ class MainWindow(QMainWindow):
         if self._export_busy():
             return
         self.queue_table.setRowCount(0)
+        self._uncounted_sources.clear()
         for source, destination in jobs:
             self._insert_queue_row(source, destination)
         self._refresh_batch_readiness()
@@ -2341,10 +2383,14 @@ class MainWindow(QMainWindow):
         row = self.queue_table.rowCount()
         self.queue_table.insertRow(row)
         has_destination = str(destination) != "."
+        # Opening a PDF is slow, so only the first rows are counted right away.
+        units = self._source_units(source) if row < _COUNTED_AT_ONCE else (
+            self._page_counts.get(file_version(source))
+        )
         values = [
             str(row + 1),
             source.name,
-            self._source_units(source),
+            units or "…",
             str(destination) if has_destination else "—",
             "0%",
             "Pending",
@@ -2359,6 +2405,21 @@ class MainWindow(QMainWindow):
             self.queue_table.setItem(row, column, item)
         self.queue_table.item(row, 1).setData(Qt.ItemDataRole.UserRole, str(source))
         self.queue_table.item(row, 4).setData(Qt.ItemDataRole.UserRole, 0)
+        if units is None:
+            self._uncounted_sources.append(source)
+            self._count_timer.start()
+
+    def _count_queued_pages(self) -> None:
+        """Fill in page counts a few files at a time so a long queue never freezes the window."""
+        rows = self._queue_rows()
+        deadline = monotonic() + 0.03
+        while self._uncounted_sources and monotonic() < deadline:
+            source = self._uncounted_sources.popleft()
+            row = rows.get(str(source))
+            if row is not None:
+                self.queue_table.item(row, 2).setText(self._source_units(source))
+        if not self._uncounted_sources:
+            self._count_timer.stop()
 
     def _batch_output_text_changed(self) -> None:
         if self._export_busy():
@@ -2380,7 +2441,7 @@ class MainWindow(QMainWindow):
         sources = self._queue_sources()
         if not sources:
             self._preferences.output_folder = output
-            save_preferences(self._preferences)
+            self._save_preferences()
             self._update_pipeline("จำ Output Folder แล้ว")
             return
         self._apply_output_folder(output)
@@ -2414,7 +2475,7 @@ class MainWindow(QMainWindow):
         self.batch_output_folder.setText(str(output))
         self._update_output_folder_button()
         self._preferences.output_folder = output
-        save_preferences(self._preferences)
+        self._save_preferences()
         sources = self._queue_sources()
         if sources:
             self._pending_batch_jobs = [
@@ -2492,6 +2553,7 @@ class MainWindow(QMainWindow):
         self._finished_summary = None
         if hasattr(self, "queue_table"):
             self._refresh_batch_readiness()
+            self._refresh_preview()
         error = None if self._rule_groups else self._page_filter_error()
         if error:
             self._update_pipeline(error)
@@ -2905,9 +2967,19 @@ class MainWindow(QMainWindow):
             accepted_words=self._page_filter_words,
         )
 
+    def _save_preferences(self) -> None:
+        """Remember folders and options; a read-only program folder must not stop the work."""
+        try:
+            save_preferences(self._preferences)
+        except OSError as error:
+            self.preferences_warning.setToolTip(str(error))
+            self.preferences_warning.show()
+        else:
+            self.preferences_warning.hide()
+
     def _open_output_folder_preference_changed(self, checked: bool) -> None:
         self._preferences.open_output_folder_on_finish = checked
-        save_preferences(self._preferences)
+        self._save_preferences()
 
     def _update_output_folder_button(self) -> None:
         if not hasattr(self, "open_output_folder_button"):
@@ -3026,7 +3098,7 @@ class MainWindow(QMainWindow):
             return
         self._input_root = input_root
         self._preferences.pdf_folder = input_root
-        save_preferences(self._preferences)
+        self._save_preferences()
         self._load_source(sources[0])
         output_text = self.batch_output_folder.text().strip()
         if not output_text or not self._is_valid_output_folder(Path(output_text)):
@@ -3089,6 +3161,7 @@ class MainWindow(QMainWindow):
         self._batch_readiness_reason = reason
         self.start_batch_action.setEnabled(readiness.can_start)
         self._batch_block_detail = {
+            "missing_output": self._output_folder_problem(),
             "invalid_rules": rule_error,
             "invalid_page_filter": filter_error,
             "missing_overlay": (
@@ -3104,9 +3177,21 @@ class MainWindow(QMainWindow):
         )
         self.start_batch_action.setToolTip(start_message)
         self.start_batch_action.setStatusTip(start_message)
+        self._update_preview_files()
         self._update_queue_summary()
         self._update_pipeline()
         self._update_settings_title()
+
+    def _output_folder_problem(self) -> str | None:
+        """Why the folder on screen cannot be used, or None when none was entered."""
+        text = self.batch_output_folder.text().strip()
+        if not text:
+            return None
+        if not self._is_valid_output_folder(Path(text)):
+            return f"หา Output Folder ไม่พบ: {text}"
+        if output_is_inside_input(self._input_root, Path(text)):
+            return "Output Folder อยู่ข้างใน Input Folder — เลือกโฟลเดอร์อื่น"
+        return None
 
     def _destination_for(
         self,
@@ -3127,21 +3212,46 @@ class MainWindow(QMainWindow):
     def _is_valid_output_folder(output: Path) -> bool:
         return output.exists() and output.is_dir()
 
-    @staticmethod
-    def _source_units(source: Path) -> str:
+    def _source_units(self, source: Path) -> str:
         if source.suffix.lower() in SUPPORTED_IMAGE_SUFFIXES:
             return "1"
-        try:
-            with fitz.open(source) as document:
-                return str(document.page_count)
-        except Exception:
-            return "?"
+        version = file_version(source)
+        if version not in self._page_counts:
+            try:
+                with fitz.open(source) as document:
+                    self._page_counts[version] = str(document.page_count)
+            except Exception:
+                return "?"
+        return self._page_counts[version]
 
     def _queue_row_for_source(self, source_key: str) -> int | None:
-        for row in range(self.queue_table.rowCount()):
-            if self.queue_table.item(row, 1).data(Qt.ItemDataRole.UserRole) == source_key:
-                return row
-        return None
+        row = self._row_by_source.get(source_key, -1)
+        if not (
+            0 <= row < self.queue_table.rowCount()
+            and self.queue_table.item(row, 1).data(Qt.ItemDataRole.UserRole) == source_key
+        ):
+            # The queue changed since the last look; progress events alone never change it.
+            self._row_by_source = self._queue_rows()
+        return self._row_by_source.get(source_key)
+
+    def _queue_rows(self) -> dict[str, int]:
+        return {
+            self.queue_table.item(row, 1).data(Qt.ItemDataRole.UserRole): row
+            for row in range(self.queue_table.rowCount())
+        }
+
+    def _update_queue_summary_soon(self) -> None:
+        """Workers report many times a second; recounting a long queue each time is too slow."""
+        if self._summary_timer.isActive():
+            self._summary_outdated = True
+            return
+        self._update_queue_summary()
+        self._summary_timer.start(250)
+
+    def _update_outdated_summary(self) -> None:
+        if self._summary_outdated:
+            self._summary_outdated = False
+            self._update_queue_summary()
 
     def _update_queue_file(self, source_key: str, status: str, progress: int) -> None:
         row = self._queue_row_for_source(source_key)
@@ -3152,7 +3262,7 @@ class MainWindow(QMainWindow):
             if self._stop_requested and status in {"Pending", "Processing"}:
                 status = "Stopping"
             self.queue_table.item(row, 5).setText(status)
-            self._update_queue_summary()
+            self._update_queue_summary_soon()
 
     def _update_queue_progress(self, source_key: str, current: int, total: int) -> None:
         row = self._queue_row_for_source(source_key)
@@ -3166,7 +3276,7 @@ class MainWindow(QMainWindow):
             self.queue_table.item(row, 5).setText(
                 "Stopping" if self._stop_requested else "Processing"
             )
-        self._update_queue_summary()
+        self._update_queue_summary_soon()
 
     def _reset_batch_progress(self) -> None:
         if not hasattr(self, "batch_progress"):
@@ -3308,7 +3418,7 @@ class MainWindow(QMainWindow):
         self._skipped_stamped_count = 0
         self._input_root = None
         self._preferences.pdf_folder = sources[0].parent
-        save_preferences(self._preferences)
+        self._save_preferences()
         if len(sources) == 1:
             self._load_source(sources[0])
             output_text = self.batch_output_folder.text().strip()
@@ -3397,6 +3507,7 @@ class MainWindow(QMainWindow):
                 self._document.close()
             self._document = document
             self._document_text = None
+            self._page_cache.clear()
             self._source_path = pdf_path
             self._pdf_path = pdf_path
             self._image_path = None
@@ -3490,7 +3601,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "ยังไม่มี Settings",
-                "กรุณาเพิ่ม Text หรือ Logo ก่อนบันทึก Settings",
+                "กรุณาเพิ่ม Text, Logo หรือเงื่อนไข ก่อนบันทึก Settings",
             )
             return False
         if self._settings_file is not None and not save_as:
@@ -3517,7 +3628,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "ยังไม่มี Settings",
-                "กรุณาเพิ่ม Text หรือ Logo ก่อนบันทึก Default",
+                "กรุณาเพิ่ม Text, Logo หรือเงื่อนไข ก่อนบันทึก Default",
             )
             return
         target = self._preferences.default_settings_file
@@ -3548,7 +3659,7 @@ class MainWindow(QMainWindow):
         is_current = self._settings_file is None or self._settings_file == target
         if self._save_overlay_settings_to_file(target, as_current=is_current):
             self._preferences.default_settings_file = target
-            save_preferences(self._preferences)
+            self._save_preferences()
             self.statusBar().showMessage(f"บันทึก Default Settings แล้ว: {target}")
 
     def _save_overlay_settings_to_file(self, target: Path, *, as_current: bool = True) -> bool:
@@ -3582,7 +3693,7 @@ class MainWindow(QMainWindow):
                 self._show_logo_file(selected["asset_path"])
             self._mark_settings_saved(target)
         self._preferences.remember_settings_file(target)
-        save_preferences(self._preferences)
+        self._save_preferences()
         self._update_recent_settings_control()
         self.statusBar().showMessage(f"บันทึก Settings แล้ว: {target}")
         return True
@@ -3698,7 +3809,7 @@ class MainWindow(QMainWindow):
 
     def _set_startup_mode(self, mode: str) -> None:
         self._preferences.startup_settings = mode
-        save_preferences(self._preferences)
+        self._save_preferences()
         self.statusBar().showMessage(
             f"เมื่อเปิดโปรแกรม: {self.startup_actions[mode].text()}"
         )
@@ -3754,7 +3865,7 @@ class MainWindow(QMainWindow):
             self._preferences.recent_settings_files = [
                 item for item in self._preferences.recent_settings_files if item != source
             ]
-            save_preferences(self._preferences)
+            self._save_preferences()
             self._update_recent_settings_control()
             self.statusBar().showMessage(f"Recent Settings หาไม่พบ: {source.name}")
             QMessageBox.warning(self, "Recent Settings หาไม่พบ", str(source))
@@ -3779,7 +3890,7 @@ class MainWindow(QMainWindow):
             return False
         missing_logos = self._missing_logo_paths(loaded)
         self._preferences.remember_settings_file(source)
-        save_preferences(self._preferences)
+        self._save_preferences()
         self._update_recent_settings_control()
         self._rule_groups = []
         self._active_rule_group_id = None
@@ -3830,7 +3941,7 @@ class MainWindow(QMainWindow):
             else None
         )
         self._preferences.remember_settings_file(source)
-        save_preferences(self._preferences)
+        self._save_preferences()
         self._update_recent_settings_control()
         self._rebuild_rule_controls()
         self._activate_rule_branch()
@@ -3849,7 +3960,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _has_any_settings(self) -> bool:
-        return bool(all_rule_overlays(self._rule_groups) if self._rule_groups else self._overlays)
+        return bool(
+            self._rule_groups or self._overlays or self.page_filter_enabled.isChecked()
+        )
 
     def _page_filter_settings(self) -> dict[str, Any]:
         return {
@@ -4452,8 +4565,36 @@ class MainWindow(QMainWindow):
         spec = overlays_to_specs([item], self._font_path)[0]
         return replace(spec, text=self._fill_preview_text(spec.text))
 
+    def _ask_output_conflict(self, conflicts: tuple[Path, ...], *, can_skip: bool) -> str:
+        """Return "overwrite", "skip" or "cancel" for outputs that already exist."""
+        names = "\n".join(path.name for path in conflicts[:8])
+        if len(conflicts) > 8:
+            names += f"\n… และอีก {len(conflicts) - 8} ไฟล์"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Output มีอยู่แล้ว")
+        box.setText(f"มีไฟล์ผลลัพธ์เดิมอยู่แล้ว {len(conflicts)} ไฟล์ ต้องการทำอย่างไร?")
+        box.setInformativeText(f"{names}\n\nโฟลเดอร์: {conflicts[0].parent}")
+        overwrite = box.addButton("เขียนทับไฟล์เดิม", QMessageBox.ButtonRole.DestructiveRole)
+        skip = (
+            box.addButton("ทำเฉพาะไฟล์ที่ยังไม่มี", QMessageBox.ButtonRole.AcceptRole)
+            if can_skip else None
+        )
+        cancel = box.addButton("ยกเลิก", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(skip or cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is overwrite:
+            return "overwrite"
+        return "skip" if skip is not None and clicked is skip else "cancel"
+
     def _start_export(
-        self, jobs: list[tuple[Path, Path]], numbers: dict[Path, int] | None = None
+        self,
+        jobs: list[tuple[Path, Path]],
+        numbers: dict[Path, int] | None = None,
+        *,
+        overwrite: bool = False,
     ) -> bool:
         if self._export_busy() or not jobs:
             self._refresh_batch_readiness()
@@ -4477,11 +4618,22 @@ class MainWindow(QMainWindow):
             missing_logo_paths=self._missing_logo_paths(self._enabled_rule_overlays()),
             specs=specs,
             page_text_rule=page_text_rule,
-            overwrite=self.overwrite_outputs.isChecked(),
+            overwrite=overwrite or self.overwrite_outputs.isChecked(),
             resume_enabled=self._config.resume_enabled,
             rule_groups=rule_groups,
             tokens=tokens,
+            queued_sources=self._queue_sources(),
         )
+        if preflight.conflicts:
+            taken = set(preflight.conflicts)
+            free = [job for job in jobs if job[1] not in taken]
+            answer = self._ask_output_conflict(preflight.conflicts, can_skip=bool(free))
+            if answer == "cancel":
+                self._refresh_batch_readiness()
+                return False
+            return self._start_export(
+                free if answer == "skip" else jobs, numbers, overwrite=answer == "overwrite"
+            )
         if not preflight.ok:
             QMessageBox.warning(
                 self,
@@ -4498,12 +4650,12 @@ class MainWindow(QMainWindow):
         self._stamp_reports = {}
         self._stop_requested = False
         self._finished_summary = None
-        for source, _destination in jobs:
-            row = self._queue_row_for_source(str(source))
-            if row is not None:
-                self.queue_table.item(row, 6).setText("")
-                self.queue_table.item(row, 6).setToolTip("")
-                self._update_queue_file(str(source), "Pending", 0)
+        for row in self._running_rows():
+            self.queue_table.item(row, 4).setText("0%")
+            self.queue_table.item(row, 4).setData(Qt.ItemDataRole.UserRole, 0)
+            self.queue_table.item(row, 5).setText("Pending")
+            self.queue_table.item(row, 6).setText("")
+            self.queue_table.item(row, 6).setToolTip("")
         self._export_started_at = monotonic()
         self._thread = QThread(self)
         self._worker = ExportWorker(
@@ -4589,7 +4741,7 @@ class MainWindow(QMainWindow):
         notes = [
             f"{Path(source).name}: {stamp_report_text(report)}"
             for source, report in self._stamp_reports.items()
-            if report.unstamped_pages
+            if report.needs_attention
         ]
         if len(notes) > 8:
             notes = [*notes[:8], f"… และอีก {len(notes) - 8} ไฟล์ (ดูในแท็บผลลัพธ์)"]
@@ -4720,9 +4872,9 @@ class MainWindow(QMainWindow):
         self._update_rule_preview_status()
         if self._image_path is not None:
             self._update_page_controls()
-            reader = QImageReader(str(self._image_path))
-            reader.setAutoTransform(True)  # Export honours the camera's orientation tag.
-            pixmap = QPixmap.fromImage(reader.read())
+            pixmap = self._page_cache.get(
+                file_version(self._image_path), self._render_preview_image
+            )
             if pixmap.isNull():
                 return
             self._scene.addPixmap(pixmap)
@@ -4736,8 +4888,27 @@ class MainWindow(QMainWindow):
             self._show_empty_preview_state()
             return
         self._update_page_controls()
-        page = self._document[self._preview_page_index]
-        pixmap = page.get_pixmap(
+        pixmap = self._page_cache.get(self._preview_page_index, self._render_preview_page)
+        self._scene.addPixmap(pixmap)
+        if not self._preview_bakes_overlays:
+            self._scene.setSceneRect(0, 0, pixmap.width(), pixmap.height())
+            self._apply_preview_zoom()
+            return
+        self._draw_preview_overlays(pixmap.width(), pixmap.height())
+        if not self._preview_page_is_stamped():
+            for graphic in self._scene.items():
+                if isinstance(graphic, DraggablePixmapItem):
+                    graphic.setOpacity(graphic.opacity() * 0.25)
+        self._scene.setSceneRect(0, 0, pixmap.width(), pixmap.height())
+        self._apply_preview_zoom()
+
+    def _render_preview_image(self) -> QPixmap:
+        reader = QImageReader(str(self._image_path))
+        reader.setAutoTransform(True)  # Export honours the camera's orientation tag.
+        return QPixmap.fromImage(reader.read())
+
+    def _render_preview_page(self) -> QPixmap:
+        pixmap = self._document[self._preview_page_index].get_pixmap(
             matrix=fitz.Matrix(_PDF_PREVIEW_SCALE, _PDF_PREVIEW_SCALE), alpha=False
         )
         image = QImage(
@@ -4747,21 +4918,33 @@ class MainWindow(QMainWindow):
             pixmap.stride,
             QImage.Format.Format_RGB888,
         ).copy()
-        self._scene.addPixmap(QPixmap.fromImage(image))
-        if not self._preview_bakes_overlays:
-            self._scene.setSceneRect(0, 0, pixmap.width, pixmap.height)
-            self._apply_preview_zoom()
-            return
-        self._draw_preview_overlays(pixmap.width, pixmap.height)
-        self._scene.setSceneRect(0, 0, pixmap.width, pixmap.height)
-        self._apply_preview_zoom()
+        return QPixmap.fromImage(image)
+
+    def _preview_physical_layer(
+        self, spec: PdfOverlaySpec, page_width: float, units_per_mm: float
+    ) -> tuple[Any, float, float]:
+        """Moving a layer does not change its picture, so leave the position out of the key."""
+        look = replace(
+            spec, position=Position.TOP_LEFT, x_percent=0, y_percent=0, x_mm=0, y_mm=0,
+            anchor_mode="top_left", z_index=0,
+        )
+        key = look, file_version(spec.asset_path or ""), page_width, units_per_mm
+        return self._layer_cache.get(
+            key, lambda: render_physical_layer(spec, page_width, units_per_mm)
+        )
 
     def _update_rule_preview_status(self) -> None:
         if not hasattr(self, "rule_preview_status"):
             return
         group = self._active_rule_group()
         if group is None:
-            self.rule_preview_status.setText("โหมดเดิม — แสดง Overlay ชุดเดียว")
+            self.rule_preview_status.setText(
+                "ประทับทุกหน้า"
+                if self._image_path is not None or not self.page_filter_enabled.isChecked()
+                else "หน้านี้จะประทับ"
+                if self._preview_page_is_stamped()
+                else "หน้านี้จะไม่ประทับ เพราะไม่ตรงตัวกรองหน้า — แสดง Text/Logo แบบจาง"
+            )
             return
         try:
             model = next(
@@ -4808,6 +4991,18 @@ class MainWindow(QMainWindow):
         except (StopIteration, TypeError, ValueError) as error:
             self.rule_preview_status.setText(f"Rule ยังไม่พร้อม: {error}")
 
+    def _preview_page_is_stamped(self) -> bool:
+        """Apply the page filter to the page on screen, as export will."""
+        if self._document is None or self._page_filter_error():
+            return True  # Nothing to judge yet; an unfinished filter shows its own message.
+        rule = self._page_text_rule()
+        if rule is None:
+            return True
+        page = self._document[self._preview_page_index]
+        return rule.matches_page(
+            self._preview_page_index + 1, self._document.page_count
+        ) and rule.matches(page.get_text("text"))
+
     def _show_empty_preview_state(self) -> None:
         self._scene.setSceneRect(0, 0, 640, 420)
         message = self._scene.addText(
@@ -4837,7 +5032,7 @@ class MainWindow(QMainWindow):
                     units = self._preview_units_per_mm(preview_width)
                     native_units = 96 / 25.4 if self._image_path is not None else 72 / 25.4
                     scale = units / native_units
-                    layer, width, height = render_physical_layer(
+                    layer, width, height = self._preview_physical_layer(
                         spec, preview_width / scale, native_units
                     )
                     image = QImage(
@@ -4895,7 +5090,10 @@ class MainWindow(QMainWindow):
                     item["id"] == selected_id and not item.get("locked", False)
                 )
             elif item["asset_path"]:
-                logo = QPixmap(item["asset_path"])
+                logo = self._logo_cache.get(
+                    file_version(item["asset_path"]),
+                    lambda path=item["asset_path"]: QPixmap(path),
+                )
                 if not logo.isNull():
                     width = int(preview_width * item["logo_size"] / 100)
                     scaled_logo = logo.scaledToWidth(

@@ -1,14 +1,22 @@
+import os
+import pickle
 from pathlib import Path
 
+import fitz
+import pytest
+from mtpdflogo.application import export_engine
 from mtpdflogo.application.batch import BatchJob, job_key, load_manifest, save_manifest
 from mtpdflogo.application.export_engine import (
     ExportCallbacks,
     ExportEngine,
+    error_text,
     process_file_job,
 )
 from mtpdflogo.application.export_policy import settings_fingerprint
-from mtpdflogo.domain.models import OverlayType, Position
+from mtpdflogo.domain.models import OverlayType, Position, StampReport
+from mtpdflogo.domain.rules import RuleBranch, RuleCondition, RuleGroup
 from mtpdflogo.infrastructure.pdf.overlay_service import PageTextRule, PdfOverlaySpec
+from PIL import Image
 
 
 class FakeCancelEvent:
@@ -174,3 +182,88 @@ def test_export_engine_source_stat_failure_is_isolated(tmp_path: Path) -> None:
     assert updates == [(str(source), "Failed", 0)]
     assert failures and failures[0][0] == str(source)
     assert manifest[job_key(BatchJob(source, destination))]["status"] == "failed"
+
+
+def _crash_on_bad(source: Path, destination: Path, *_args) -> StampReport:
+    """Runs in a worker process: one file takes the whole process down with it."""
+    if source.stem == "bad":
+        os._exit(3)
+    destination.write_bytes(b"done")
+    return StampReport(1)
+
+
+def test_a_crashing_file_does_not_take_the_others_down(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(export_engine, "process_file_job", _crash_on_bad)
+    jobs = []
+    for name in ("one", "bad", "three", "four", "five"):
+        source = tmp_path / f"{name}.pdf"
+        source.write_bytes(b"x")
+        jobs.append((source, tmp_path / f"{name}-out.pdf"))
+    failed: dict[str, str] = {}
+    engine = ExportEngine(
+        jobs, [_text_spec()], None, tmp_path / "status.json", worker_count=2,
+        callbacks=ExportCallbacks(
+            file_failed=lambda source, error: failed.update({Path(source).stem: error})
+        ),
+    )
+
+    result = engine.run()
+
+    assert (result.completed, result.failures) == (4, 1)
+    assert list(failed) == ["bad"] and "ตัวประมวลผลปิดตัวเอง" in failed["bad"]
+    assert all(destination.exists() for source, destination in jobs if source.stem != "bad")
+
+
+def test_a_locked_status_file_does_not_stop_the_batch(tmp_path: Path, monkeypatch) -> None:
+    def locked(*_args) -> None:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(export_engine, "process_file_job", _crash_on_bad)
+    monkeypatch.setattr(export_engine, "save_manifest", locked)
+    jobs = []
+    for name in ("one", "two"):
+        source = tmp_path / f"{name}.pdf"
+        source.write_bytes(b"x")
+        jobs.append((source, tmp_path / f"{name}-out.pdf"))
+
+    result = ExportEngine(jobs, [_text_spec()], None, tmp_path / "status.json", 1).run()
+
+    assert (result.completed, result.failures) == (2, 0)
+    assert "บันทึกสถานะงานไม่ได้" in result.message
+
+
+def test_error_text_says_what_to_do_when_the_output_is_open() -> None:
+    replacing = PermissionError(13, "Access is denied", "a.tmp", None, "a.pdf")
+
+    assert "เปิดอยู่ในโปรแกรมอื่น" in error_text(replacing)
+    assert "ไม่มีสิทธิ์" in error_text(PermissionError(13, "Access is denied", "a.pdf"))
+    assert error_text(ValueError("plain")) == "plain"
+
+
+def test_pictures_work_with_rules_for_the_last_page(tmp_path: Path) -> None:
+    source, output = tmp_path / "scan.png", tmp_path / "out.png"
+    Image.new("RGB", (120, 90), "white").save(source)
+    condition = RuleCondition("c", "c", "secret", 1, None, negate=True)
+    group = RuleGroup(
+        "g", "g", "", (RuleBranch("b", "b", (_text_spec(),), conditions=(condition,)),),
+        page_ranges="last",
+    )
+
+    report = process_file_job(
+        source, output, [], None, FakeCancelEvent(), FakeProgressQueue(), [group]
+    )
+
+    assert report == StampReport(1, (), (1,))
+
+
+def test_mupdf_errors_can_leave_the_worker_process(tmp_path: Path, monkeypatch) -> None:
+    def broken(*_args, **_kwargs) -> None:
+        raise fitz.mupdf.FzErrorFormat("cycle in page tree")
+
+    monkeypatch.setattr(export_engine, "apply_overlays", broken)
+    with pytest.raises(RuntimeError, match="เสียหาย") as caught:
+        process_file_job(
+            tmp_path / "a.pdf", tmp_path / "b.pdf", [], None,
+            FakeCancelEvent(), FakeProgressQueue(),
+        )
+    assert "cycle in page tree" in str(pickle.loads(pickle.dumps(caught.value)))

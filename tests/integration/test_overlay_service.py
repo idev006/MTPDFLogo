@@ -498,3 +498,100 @@ def test_last_page_is_resolved_per_document(tmp_path: Path) -> None:
             page_text_rule=PageTextRule("", page_ranges="last"),
         )
         assert report.unstamped_pages == tuple(range(1, pages))
+
+
+def _stamp_box(path: Path) -> tuple[int, int, tuple[int, int, int, int] | None]:
+    with fitz.open(path) as document:
+        pixels = document[0].get_pixmap()
+        page = Image.frombytes("RGB", (pixels.width, pixels.height), pixels.samples)
+    ink = page.convert("L").point(lambda value: 255 if value < 200 else 0).getbbox()
+    return page.width, page.height, ink
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("crop", [None, (100, 100, 500, 750), (20, 20, 580, 780)])
+def test_stamp_keeps_its_margin_on_rotated_and_cropped_pages(tmp_path, rotation, crop) -> None:
+    source, output = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    with fitz.open() as document:
+        page = document.new_page(width=600, height=800)
+        if crop:
+            page.set_cropbox(fitz.Rect(crop))
+        page.set_rotation(rotation)
+        document.save(source)
+    spec = PdfOverlaySpec(
+        overlay_type=OverlayType.TEXT, position=Position.BOTTOM_RIGHT, text="APPROVED"
+    )
+
+    apply_overlays(source, output, [spec])
+
+    width, height, ink = _stamp_box(output)
+    assert ink is not None
+    assert width - ink[2] == pytest.approx(30, abs=3)
+    assert height - ink[3] == pytest.approx(30, abs=3)
+    assert ink[2] - ink[0] > ink[3] - ink[1]  # Still reads left to right.
+    with fitz.open(output) as document:
+        assert document[0].rotation == rotation
+
+
+def test_same_text_is_drawn_once_per_document(tmp_path, monkeypatch) -> None:
+    from mtpdflogo.infrastructure.pdf import overlay_service
+
+    source, output = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    with fitz.open() as document:
+        for _ in range(4):
+            document.new_page()
+        document.save(source)
+    drawn: list[str] = []
+    draw = overlay_service.render_text_layer
+    monkeypatch.setattr(
+        overlay_service, "render_text_layer",
+        lambda spec: drawn.append(spec.text) or draw(spec),
+    )
+
+    apply_overlays(
+        source, output,
+        [PdfOverlaySpec(
+            overlay_type=OverlayType.TEXT, position=Position.MIDDLE_CENTER, text="SAME"
+        )],
+    )
+
+    assert drawn == ["SAME"]
+    with fitz.open(output) as document:
+        assert all(len(page.get_images()) == 1 for page in document)
+
+
+def test_scanned_page_is_reported_when_a_condition_needs_its_text(tmp_path) -> None:
+    source, output, scan = tmp_path / "in.pdf", tmp_path / "out.pdf", tmp_path / "scan.png"
+    Image.new("RGB", (60, 60), "gray").save(scan)
+    with fitz.open() as document:
+        document.new_page().insert_text((40, 72), "public")
+        document.new_page().insert_image(fitz.Rect(0, 0, 300, 300), filename=scan)
+        document.new_page()  # Blank, not scanned.
+        document.save(source)
+    spec = PdfOverlaySpec(
+        overlay_type=OverlayType.TEXT, position=Position.MIDDLE_CENTER, text="OK"
+    )
+    condition = RuleCondition("c", "c", "secret", 1, None, negate=True)
+    group = RuleGroup(
+        "g", "g", "", (RuleBranch("b", "b", (spec,), conditions=(condition,)),)
+    )
+
+    report = apply_overlays(source, output, [], rule_groups=[group])
+
+    assert report == StampReport(3, (), (2,))
+    assert apply_overlays(source, output, [spec]).unreadable_pages == ()
+
+
+def test_damaged_source_is_reported(tmp_path) -> None:
+    source, output = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    with fitz.open() as document:
+        for number in range(20):
+            document.new_page().insert_text((40, 72), f"page {number} " * 20)
+        document.save(source)
+    content = source.read_bytes()
+    source.write_bytes(content[: content.rindex(b"xref\n0")])  # Lost its index.
+    spec = PdfOverlaySpec(
+        overlay_type=OverlayType.TEXT, position=Position.MIDDLE_CENTER, text="OK"
+    )
+
+    assert apply_overlays(source, output, [spec]).repaired

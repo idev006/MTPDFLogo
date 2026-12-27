@@ -64,3 +64,10 @@ def test_stamp_report_text_names_unstamped_pages() -> None:
     partial = stamp_report_text(StampReport(10, (1, 2, 3, 7)))
     assert "6/10" in partial
     assert partial.endswith("1-3, 7")
+
+
+def test_stamp_report_text_warns_about_scans_and_damaged_files() -> None:
+    text = stamp_report_text(StampReport(4, (), (2, 3), True))
+
+    assert text.startswith("ประทับครบ 4 หน้า")
+    assert "อ่านข้อความไม่ได้: 2-3" in text and "เสียหาย" in text

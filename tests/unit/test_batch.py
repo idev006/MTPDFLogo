@@ -1,6 +1,8 @@
 from pathlib import Path
 
+import pytest
 from mtpdflogo.application.batch import (
+    BatchJob,
     BatchRunner,
     BatchStatus,
     build_jobs,
@@ -116,3 +118,38 @@ def test_is_stamped_output_matches_only_the_configured_suffix() -> None:
     assert is_stamped_output(Path("a-watermask.pdf"), "-watermask")
     assert not is_stamped_output(Path("watermask-a.pdf"), "-watermask")
     assert not is_stamped_output(Path("a.pdf"), "")
+
+
+def test_an_output_must_not_replace_another_input_of_the_batch(tmp_path: Path) -> None:
+    first, second = tmp_path / "a.pdf", tmp_path / "a-watermask.pdf"
+    first.touch()
+    second.touch()
+
+    issues = validate_jobs(
+        [BatchJob(first, second), BatchJob(second, tmp_path / "a-watermask-watermask.pdf")]
+    )
+
+    assert [issue.source for issue in issues] == [first]
+    assert second.name in issues[0].message
+
+
+def test_save_manifest_waits_for_a_short_lock_and_leaves_no_temporary_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "status.json"
+    replace, attempts = Path.replace, []
+
+    def busy_once(self: Path, target: Path) -> Path:
+        attempts.append(target)
+        if len(attempts) == 1:
+            raise PermissionError(13, "Access is denied")
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", busy_once)
+    save_manifest(path, {"job": {"status": "completed"}})
+
+    assert load_manifest(path) == {"job": {"status": "completed"}}
+    monkeypatch.setattr(Path, "replace", lambda *_args: (_ for _ in ()).throw(PermissionError()))
+    with pytest.raises(PermissionError):
+        save_manifest(path, {})
+    assert list(tmp_path.iterdir()) == [path]

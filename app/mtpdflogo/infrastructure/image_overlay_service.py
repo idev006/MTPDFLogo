@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -14,10 +15,13 @@ from mtpdflogo.domain.models import OverlayType, PositionMode, StampReport
 from mtpdflogo.infrastructure.pdf.overlay_service import (
     PdfOverlaySpec,
     _requires_explicit_font,
+    open_rgba,
     render_physical_layer,
 )
 
 TEXT_RASTER_SCALE = 3
+# Pillow's default of 75 visibly damages scans; 95 keeps them close to the original.
+JPEG_QUALITY = 95
 
 
 def apply_image_overlays(
@@ -38,7 +42,8 @@ def apply_image_overlays(
     if tokens is not None:
         active = tokens.fill_specs(active, 1, 1)
     with Image.open(source) as source_image:
-        base = ImageOps.exif_transpose(source_image).convert("RGBA")
+        base = open_rgba(ImageOps.exif_transpose(source_image))
+        metadata = _print_metadata(source_image)
         stamped = False
         for spec in active:
             if spec.overlay_type is OverlayType.TEXT and not spec.text:
@@ -54,7 +59,7 @@ def apply_image_overlays(
                 _apply_text(base, spec)
             else:
                 _apply_logo(base, spec)
-        _save_atomically(base, destination)
+        _save_atomically(base, destination, metadata)
     if progress_callback:
         progress_callback(1, 1)
     return StampReport(1, () if stamped else (1,))
@@ -115,7 +120,7 @@ def _apply_logo(base: Image.Image, spec: PdfOverlaySpec) -> None:
     if spec.asset_path is None or not spec.asset_path.exists():
         raise FileNotFoundError(f"Logo asset not found: {spec.asset_path}")
     with Image.open(spec.asset_path) as source_logo:
-        logo = ImageOps.exif_transpose(source_logo).convert("RGBA")
+        logo = open_rgba(ImageOps.exif_transpose(source_logo))
     target_width = max(1, round(base.width * spec.width_percent / 100))
     target_height = max(1, round(target_width * logo.height / logo.width))
     logo = logo.resize((target_width, target_height), Image.Resampling.LANCZOS)
@@ -153,9 +158,27 @@ def _anchor_xy(
     return round(x), round(y)
 
 
-def _save_atomically(image: Image.Image, destination: Path) -> None:
-    suffix = destination.suffix.lower()
-    output = image.convert("RGB") if suffix in {".jpg", ".jpeg"} else image
+def _print_metadata(source: Image.Image) -> dict[str, Any]:
+    """What a printer needs to reproduce the picture: its real size and its colours."""
+    metadata: dict[str, Any] = {}
+    dpi = source.info.get("dpi")
+    if dpi and all(value > 0 for value in dpi):
+        metadata["dpi"] = (float(dpi[0]), float(dpi[1]))
+    # The output is always RGB, so a gray or CMYK profile would describe it wrongly.
+    if source.info.get("icc_profile") and source.mode in {"RGB", "RGBA", "P"}:
+        metadata["icc_profile"] = source.info["icc_profile"]
+    return metadata
+
+
+def _save_atomically(
+    image: Image.Image, destination: Path, metadata: dict[str, Any]
+) -> None:
+    options = dict(metadata)
+    output = image
+    if destination.suffix.lower() in {".jpg", ".jpeg"}:
+        output = image.convert("RGB")
+        options.update(quality=JPEG_QUALITY, subsampling=0)
+    output.info.pop("icc_profile", None)  # Pillow would write it even when it no longer fits.
     with tempfile.NamedTemporaryFile(
         prefix=f".{destination.stem}-",
         suffix=f".tmp{destination.suffix}",
@@ -164,7 +187,7 @@ def _save_atomically(image: Image.Image, destination: Path) -> None:
     ) as temporary:
         temporary_path = Path(temporary.name)
     try:
-        output.save(temporary_path)
+        output.save(temporary_path, **options)
         temporary_path.replace(destination)
     finally:
         temporary_path.unlink(missing_ok=True)

@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from mtpdflogo.application.page_ranges import PageRange, page_in_ranges, parse_page_ranges
 from mtpdflogo.application.positioning import resolve_overlay_top_left
-from mtpdflogo.application.rule_pipeline import resolve_page_overlays
+from mtpdflogo.application.rule_pipeline import groups_read_text, resolve_page_overlays
 from mtpdflogo.application.text_matching import count_words, normalize_text, searchable_text
 from mtpdflogo.application.text_tokens import TextTokens
 from mtpdflogo.domain.models import OverlayType, Position, PositionMode, StampReport
@@ -180,30 +180,64 @@ def _anchor_rect(
     return fitz.Rect(horizontal, vertical, horizontal + width, vertical + height)
 
 
-def _apply_text(page: fitz.Page, page_rect: fitz.Rect, spec: PdfOverlaySpec) -> None:
-    _apply_text_as_image(page, page_rect, spec)
+# spec -> (PDF xref, width, height) in points
+_TextCache = dict[PdfOverlaySpec, tuple[int, float, float]]
+
+
+def _apply_text(
+    page: fitz.Page, page_rect: fitz.Rect, spec: PdfOverlaySpec, text_cache: _TextCache
+) -> None:
+    _apply_text_as_image(page, page_rect, spec, text_cache)
 
 
 def _apply_text_as_image(
     page: fitz.Page,
     page_rect: fitz.Rect,
     spec: PdfOverlaySpec,
+    text_cache: _TextCache,
 ) -> None:
     """Render text to a transparent image so Thai/Unicode glyphs survive PDF export."""
     if not spec.text:
+        return
+    if spec in text_cache:
+        # Drawing and compressing the same text on every page is most of the export time.
+        xref, width, height = text_cache[spec]
+        rect = _anchor_rect(page_rect, spec, spec.position, width, height, spec.margin_pt)
+        _insert_upright(page, rect, xref=xref)
         return
     image, width, height = render_text_layer(spec)
     stream = BytesIO()
     image.save(stream, format="PNG")
     rect = _anchor_rect(page_rect, spec, spec.position, width, height, spec.margin_pt)
-    _insert_upright(page, rect, stream=stream.getvalue())
+    text_cache[spec] = (_insert_upright(page, rect, stream=stream.getvalue()), width, height)
 
 
 def _insert_upright(page: fitz.Page, rect: fitz.Rect, **image: Any) -> int:
     """Insert at a rect measured on the page as displayed, honouring /Rotate."""
-    return page.insert_image(
-        rect * page.derotation_matrix, rotate=page.rotation, overlay=True, **image
-    )
+    rotation = page.rotation
+    if not rotation:
+        return page.insert_image(rect, overlay=True, **image)
+    # PyMuPDF misplaces images on pages that are both rotated and cropped, so insert on the
+    # unrotated page and map the displayed position ourselves.
+    page.set_rotation(0)
+    try:
+        width, height = page.rect.width, page.rect.height
+        to_unrotated = {
+            90: fitz.Matrix(0, -1, 1, 0, 0, height),
+            180: fitz.Matrix(-1, 0, 0, -1, width, height),
+            270: fitz.Matrix(0, 1, -1, 0, width, 0),
+        }[rotation]
+        return page.insert_image(rect * to_unrotated, rotate=rotation, overlay=True, **image)
+    finally:
+        page.set_rotation(rotation)
+
+
+def open_rgba(image: Image.Image) -> Image.Image:
+    """Convert any supported picture to RGBA, keeping the grays of 16-bit files."""
+    if image.mode.startswith("I"):
+        # Pillow would clip 0-65535 at 255, which turns the whole picture white.
+        image = image.point(lambda value: value / 256).convert("L")
+    return image.convert("RGBA")
 
 
 def render_text_layer(spec: PdfOverlaySpec) -> tuple[Image.Image, float, float]:
@@ -255,7 +289,7 @@ def render_physical_layer(
     if spec.asset_path is None:
         raise FileNotFoundError("Logo asset not found")
     with Image.open(spec.asset_path) as source:
-        image = source.convert("RGBA")
+        image = open_rgba(source)
     width = (
         spec.width_mm * units_per_mm if spec.width_mm is not None
         else page_width * spec.width_percent / 100
@@ -296,7 +330,7 @@ def _apply_image(
     if spec.asset_path is None or not spec.asset_path.exists():
         raise FileNotFoundError(f"Logo asset not found: {spec.asset_path}")
     with Image.open(spec.asset_path) as source_image:
-        image = source_image.convert("RGBA")
+        image = open_rgba(source_image)
         # Keep logos sharp in print, but never invent pixels the source does not have.
         raster_width = max(target_width, min(image.width, target_width * _LOGO_RASTER_SCALE))
         raster_height = max(1, round(raster_width * image.height / image.width))
@@ -333,11 +367,21 @@ def apply_overlays(
         (item for item in overlays if item.enabled), key=lambda item: item.z_index
     )
     with fitz.open(source) as document:
+        if document.needs_pass:
+            raise ValueError("ไฟล์นี้ตั้งรหัสผ่านไว้ ต้องปลดรหัสก่อนใช้งาน")
         image_cache: _ImageCache = {}
+        text_cache: _TextCache = {}
         physical_cache = {}
         unstamped_pages: list[int] = []
+        unreadable_pages: list[int] = []
         total_pages = document.page_count
         document_text = None
+        # Look before stamping: pages may share one image list, which then also holds our stamp.
+        has_picture = (
+            [bool(page.get_images()) for page in document]
+            if rule_groups is not None or page_text_rule is not None
+            else []
+        )
         if rule_groups is not None and any(
             group.enabled
             and (
@@ -355,10 +399,14 @@ def apply_overlays(
             if cancel_check and cancel_check():
                 raise RuntimeError("batch cancelled")
             page_rect = page.rect
+            page_text: str | None = None  # Set only when a condition needs the text.
             if rule_groups is not None:
+                rule_text = page.get_text("text")
+                if groups_read_text(rule_groups, page_number, total_pages):
+                    page_text = rule_text
                 selected, _matches = resolve_page_overlays(
                     rule_groups,
-                    page_text=page.get_text("text"),
+                    page_text=rule_text,
                     page_number=page_number,
                     document_text=document_text,
                     page_count=total_pages,
@@ -370,10 +418,20 @@ def apply_overlays(
                 should_apply = bool(active)
             else:
                 active = legacy_active
-                should_apply = page_text_rule is None or (
-                    page_text_rule.matches_page(page_number, total_pages)
-                    and page_text_rule.matches(page.get_text("text"))
+                should_apply = page_text_rule is None or page_text_rule.matches_page(
+                    page_number, total_pages
                 )
+                if should_apply and page_text_rule is not None:
+                    rule_text = page.get_text("text")
+                    if page_text_rule.keyword:
+                        page_text = rule_text
+                    should_apply = page_text_rule.matches(rule_text)
+            if (
+                page_text is not None
+                and not page_text.strip()
+                and has_picture[page_number - 1]
+            ):
+                unreadable_pages.append(page_number)
             stamped = False
             if should_apply:
                 if tokens is not None:
@@ -396,7 +454,7 @@ def apply_overlays(
                         xref = _insert_upright(page, rect, stream=data, xref=xref)
                         physical_cache[key] = (data, width, height, xref)
                     elif spec.overlay_type is OverlayType.TEXT:
-                        _apply_text(page, page_rect, spec)
+                        _apply_text(page, page_rect, spec, text_cache)
                     else:
                         _apply_image(page, page_rect, spec, image_cache)
             if not stamped:
@@ -415,4 +473,7 @@ def apply_overlays(
             temporary_path.replace(destination)
         finally:
             temporary_path.unlink(missing_ok=True)
-    return StampReport(total_pages, tuple(unstamped_pages))
+        repaired = document.is_repaired
+    return StampReport(
+        total_pages, tuple(unstamped_pages), tuple(unreadable_pages), repaired
+    )

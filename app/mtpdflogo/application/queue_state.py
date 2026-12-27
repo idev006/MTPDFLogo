@@ -29,6 +29,7 @@ def queue_summary_text(
     output_ready: bool,
     workers: int,
     readiness_reason: str,
+    detail: str | None = None,
 ) -> str:
     """Return a concise user-facing queue summary."""
     if total == 0:
@@ -36,7 +37,11 @@ def queue_summary_text(
     status_text = ", ".join(
         f"{status_message(name)}: {count}" for name, count in sorted(statuses.items())
     )
-    ready_text = readiness_message(readiness_reason, output_ready=output_ready)
+    ready_text = (
+        detail
+        if detail and not output_ready
+        else readiness_message(readiness_reason, output_ready=output_ready)
+    )
     return f"{total} ไฟล์ใน queue | {status_text} | Workers: {workers} | {ready_text}"
 
 
@@ -55,6 +60,18 @@ def blocked_start_message(reason: str) -> str:
 
 def stamp_report_text(report: StampReport) -> str:
     """Describe which pages were stamped, as evidence for the results table."""
+    notes = [_stamped_pages_text(report)]
+    if report.unreadable_pages:
+        notes.append(
+            f"หน้าสแกนที่อ่านข้อความไม่ได้: {_compact_pages(report.unreadable_pages)} "
+            "โปรดตรวจว่าประทับถูกหน้า"
+        )
+    if report.repaired:
+        notes.append("ไฟล์ต้นฉบับเสียหาย เนื้อหาบางหน้าอาจหาย โปรดเทียบกับต้นฉบับ")
+    return " | ".join(notes)
+
+
+def _stamped_pages_text(report: StampReport) -> str:
     if not report.unstamped_pages:
         return f"ประทับครบ {report.total_pages} หน้า"
     if not report.stamped_pages:

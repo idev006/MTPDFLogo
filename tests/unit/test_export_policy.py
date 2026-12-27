@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import fitz
+import pytest
+from mtpdflogo.application import export_policy, physical_preflight
 from mtpdflogo.application.batch import BatchJob, job_key, save_manifest
 from mtpdflogo.application.export_policy import (
     evaluate_batch_readiness,
@@ -10,8 +13,10 @@ from mtpdflogo.application.export_policy import (
     preflight_batch_export,
     settings_fingerprint,
 )
-from mtpdflogo.domain.models import OverlayType, Position
+from mtpdflogo.domain.models import OverlayType, Position, PositionMode
+from mtpdflogo.domain.rules import RuleBranch, RuleCondition, RuleGroup
 from mtpdflogo.infrastructure.pdf.overlay_service import PageTextRule, PdfOverlaySpec
+from PIL import Image
 
 
 def test_settings_fingerprint_changes_when_text_changes() -> None:
@@ -302,3 +307,101 @@ def test_preflight_allows_valid_request_and_returns_manifest_contract(tmp_path: 
     assert result.ok
     assert result.manifest_path == output_root / ".mtpdflogo-batch-status.json"
     assert result.settings_fingerprint == settings_fingerprint(specs, None)
+
+
+def _mm_logo(path: Path) -> PdfOverlaySpec:
+    Image.new("RGB", (40, 20), "red").save(path)
+    return PdfOverlaySpec(
+        overlay_type=OverlayType.IMAGE, position=Position.TOP_LEFT, asset_path=path,
+        position_mode=PositionMode.FIXED_MM, x_mm=5, y_mm=5, width_mm=20,
+    )
+
+
+def _preflight(jobs: list[tuple[Path, Path]], output: Path, spec: PdfOverlaySpec):
+    branch = RuleBranch(
+        "b", "b", (spec,), conditions=(RuleCondition("c", "c", "word", 1, None),)
+    )
+    return preflight_batch_export(
+        jobs=jobs, input_root=None, output_root=output, has_effective_overlay=True,
+        page_filter_error=None, missing_logo_paths=[], specs=[], page_text_rule=None,
+        overwrite=False, resume_enabled=True, rule_groups=[RuleGroup("g", "g", "", (branch,))],
+    )
+
+
+def test_one_locked_pdf_does_not_block_a_rule_batch(tmp_path: Path) -> None:
+    good, locked, output = tmp_path / "good.pdf", tmp_path / "locked.pdf", tmp_path / "out"
+    with fitz.open() as document:
+        document.new_page()
+        document.save(good)
+        document.save(locked, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="x", owner_pw="y")
+    jobs = [(path, output / path.name) for path in (good, locked)]
+    text = PdfOverlaySpec(
+        overlay_type=OverlayType.TEXT, position=Position.MIDDLE_CENTER, text="OK"
+    )
+
+    assert _preflight(jobs, output, text).ok
+    assert _preflight(jobs, output, _mm_logo(tmp_path / "logo.png")).ok
+
+
+def test_preflight_reads_no_file_without_millimetre_layers(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "a.pdf"
+    source.write_bytes(b"not read")
+    monkeypatch.setattr(
+        physical_preflight, "_open_pdf", lambda path: pytest.fail(f"opened {path}")
+    )
+    text = PdfOverlaySpec(
+        overlay_type=OverlayType.TEXT, position=Position.MIDDLE_CENTER, text="OK"
+    )
+
+    assert _preflight([(source, tmp_path / "out" / "a.pdf")], tmp_path / "out", text).ok
+
+
+def test_preflight_measures_a_logo_once_for_the_whole_batch(tmp_path: Path, monkeypatch) -> None:
+    jobs = []
+    for name in ("a", "b", "c"):
+        with fitz.open() as document:
+            document.new_page().insert_text((40, 72), "word")
+            document.save(tmp_path / f"{name}.pdf")
+        jobs.append((tmp_path / f"{name}.pdf", tmp_path / "out" / f"{name}.pdf"))
+    measured = []
+    render = physical_preflight.render_physical_layer
+    monkeypatch.setattr(
+        physical_preflight, "render_physical_layer",
+        lambda *args: measured.append(args) or render(*args),
+    )
+
+    assert _preflight(jobs, tmp_path / "out", _mm_logo(tmp_path / "logo.png")).ok
+    assert len(measured) == 1
+
+
+def test_preflight_names_the_existing_outputs(tmp_path: Path) -> None:
+    source, output = tmp_path / "a.pdf", tmp_path / "out"
+    source.write_bytes(b"x")
+    output.mkdir()
+    (output / "a.pdf").touch()
+    text = PdfOverlaySpec(
+        overlay_type=OverlayType.TEXT, position=Position.MIDDLE_CENTER, text="OK"
+    )
+
+    result = _preflight([(source, output / "a.pdf")], output, text)
+
+    assert not result.ok and result.conflicts == (output / "a.pdf",)
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("Invalid number of pages"), fitz.mupdf.FzErrorFormat("bad tree")]
+)
+def test_damaged_pages_do_not_block_the_batch(tmp_path: Path, monkeypatch, error) -> None:
+    source = tmp_path / "a.pdf"
+    source.write_bytes(b"x")
+
+    def broken(*_args) -> None:
+        raise error
+
+    monkeypatch.setattr(export_policy, "validate_rule_physical_source", broken)
+
+    result = _preflight(
+        [(source, tmp_path / "out" / "a.pdf")], tmp_path / "out", _mm_logo(tmp_path / "l.png")
+    )
+
+    assert result.ok

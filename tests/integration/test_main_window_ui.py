@@ -1153,15 +1153,19 @@ def test_export_preflight_blocks_existing_output_without_overwrite(
     source.touch()
     output.mkdir()
     destination.touch()
-    warnings: list[str] = []
+    asked: list[tuple[tuple[Path, ...], bool]] = []
     window = MainWindow()
     qtbot.addWidget(window)
     window._append_overlay(OverlayType.TEXT)
     window.batch_output_folder.setText(str(output))
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(
+        window,
+        "_ask_output_conflict",
+        lambda conflicts, can_skip: asked.append((conflicts, can_skip)) or "cancel",
+    )
 
     assert not window._start_export([(source, destination)])
-    assert str(destination) in warnings[0]
+    assert asked == [((destination,), False)]
 
 
 def test_output_folder_inside_input_is_blocked(qtbot, tmp_path, monkeypatch) -> None:

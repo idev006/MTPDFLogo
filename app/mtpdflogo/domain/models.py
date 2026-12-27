@@ -31,14 +31,22 @@ class Position(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class StampReport:
-    """Which pages of one exported file received no overlay."""
+    """Which pages of one exported file received no overlay, and what to double-check."""
 
     total_pages: int
     unstamped_pages: tuple[int, ...] = ()
+    # Scanned pages: a text condition was asked about them, but they hold no readable text.
+    unreadable_pages: tuple[int, ...] = ()
+    # The source was damaged and rebuilt on opening, so some of its content may be missing.
+    repaired: bool = False
 
     @property
     def stamped_pages(self) -> int:
         return self.total_pages - len(self.unstamped_pages)
+
+    @property
+    def needs_attention(self) -> bool:
+        return bool(self.unstamped_pages or self.unreadable_pages or self.repaired)
 
 
 @dataclass(frozen=True, slots=True)

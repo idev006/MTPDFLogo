@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -18,6 +19,7 @@ from mtpdflogo.config.logo_files import is_logo_folder
 
 SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 SUPPORTED_INPUT_SUFFIXES = {".pdf", *SUPPORTED_IMAGE_SUFFIXES}
+_REPLACE_ATTEMPTS = 4
 
 
 class BatchStatus(StrEnum):
@@ -117,9 +119,17 @@ def build_jobs(
     return jobs
 
 
-def validate_jobs(jobs: Iterable[BatchJob]) -> list[PreflightIssue]:
-    """Validate a batch before any PDF is opened or written."""
+def validate_jobs(
+    jobs: Iterable[BatchJob], queued_sources: Iterable[Path] = ()
+) -> list[PreflightIssue]:
+    """Validate a batch before any PDF is opened or written.
+
+    ``queued_sources`` protects files that wait in the queue but are not part of this run.
+    """
     issues: list[PreflightIssue] = []
+    jobs = list(jobs)
+    sources = {job.source.resolve() for job in jobs}
+    sources.update(source.resolve() for source in queued_sources)
     seen_destinations: set[Path] = set()
     for job in jobs:
         if not job.source.exists():
@@ -132,6 +142,12 @@ def validate_jobs(jobs: Iterable[BatchJob]) -> list[PreflightIssue]:
         seen_destinations.add(destination)
         if job.source.resolve() == destination:
             issues.append(PreflightIssue(job.source, "output must not overwrite input"))
+        elif destination in sources:
+            issues.append(
+                PreflightIssue(
+                    job.source, f"ผลลัพธ์จะทับไฟล์ต้นฉบับอีกไฟล์ในคิว: {destination.name}"
+                )
+            )
     return issues
 
 
@@ -167,7 +183,18 @@ def save_manifest(path: Path, manifest: dict[str, dict[str, str | int]]) -> None
     ) as temporary:
         temporary_path = Path(temporary.name)
         json.dump(manifest, temporary, ensure_ascii=False, indent=2)
-    temporary_path.replace(path)
+    try:
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                temporary_path.replace(path)
+                return
+            except PermissionError:
+                # Sync and antivirus programs hold the old file for a moment.
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.1)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 class BatchRunner:

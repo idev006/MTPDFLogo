@@ -10,9 +10,12 @@ from mtpdflogo.infrastructure.image_overlay_service import apply_image_overlays
 from mtpdflogo.infrastructure.pdf.overlay_service import apply_overlays
 from mtpdflogo.presentation.main_window import DraggablePixmapItem, MainWindow
 from PIL import Image, ImageChops
-from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QImage, QPainter, QWheelEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+# Tests replace this question, so keep the real one.
+_ASK_OUTPUT_CONFLICT = MainWindow._ask_output_conflict
 
 
 @pytest.fixture
@@ -369,7 +372,9 @@ def test_every_readiness_text_agrees_with_the_start_button(
     agree(False)
     window.page_filter_regex.setChecked(False)
     agree(True)
-    window._add_rule_group()
+    window._add_rule_group()  # The layer moves into the first branch.
+    agree(True)
+    window._delete_selected()
     agree(False)
     window._append_overlay(OverlayType.TEXT)
     agree(True)
@@ -564,3 +569,231 @@ def test_text_is_dragged_by_the_gap_between_letters(
 
     assert graphic.pos() != before
     qtbot.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=start + QPoint(0, 40))
+
+
+def test_first_rule_group_keeps_the_layers(window: MainWindow, tmp_path: Path) -> None:
+    window._append_overlay(OverlayType.TEXT)
+    window.text_input.setText("APPROVED")
+
+    window._add_rule_group()
+
+    assert [item["text"] for item in window._overlays] == ["APPROVED"]
+    target = tmp_path / "job.toml"
+    assert window._save_overlay_settings_to_file(target)
+    assert "APPROVED" in target.read_text(encoding="utf-8")
+    window._add_rule_group()  # Only the first group takes them over.
+    assert window._overlays == []
+
+
+def test_conditions_without_layers_are_worth_saving(
+    window: MainWindow, tmp_path: Path, monkeypatch
+) -> None:
+    asked = []
+    monkeypatch.setattr(window, "_ask_unsaved", lambda: asked.append(True) or "cancel")
+    window.page_filter_enabled.setChecked(True)
+    window.page_filter_keyword.setText("total")
+    assert not window._may_discard_settings()
+    target = tmp_path / "filter.toml"
+    assert window._save_overlay_settings_to_file(target)
+    assert window._may_discard_settings() and len(asked) == 1
+    window.page_filter_keyword.setText("")
+    window._mark_settings_saved(target)
+    assert window._load_overlay_settings_file(target)
+    assert window.page_filter_keyword.text() == "total"
+
+    window._add_rule_group()
+    assert not window._may_discard_settings()
+    rules = tmp_path / "rules.toml"
+    assert window._save_overlay_settings_to_file(rules)
+    assert window._load_overlay_settings_file(rules)
+    assert len(window._rule_groups) == 1
+
+
+def test_deleting_a_branch_with_layers_asks_first(window: MainWindow, monkeypatch) -> None:
+    window._add_rule_group()
+    window._append_overlay(OverlayType.TEXT)
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args, **_kwargs: answers.pop(0))
+
+    window._delete_rule_branch()
+    assert len(window._rule_groups[0]["branches"]) == 1
+    window._delete_rule_branch()
+    assert window._rule_groups[0]["branches"] == [] and not answers
+
+
+def test_existing_outputs_can_be_replaced_or_left_out(
+    window: MainWindow, tmp_path: Path, monkeypatch
+) -> None:
+    sources = _queue(window, tmp_path, 2)
+    window._append_overlay(OverlayType.TEXT)
+    jobs = window._queue_jobs_from_table()
+    jobs[0][1].write_bytes(b"older result")
+    started: list[tuple[list[Path], dict]] = []
+
+    class Worker:
+        def __init__(self, run_jobs, *args) -> None:
+            tokens = args[-1]
+            started.append(
+                ([job[0] for job in run_jobs], {k.stem: v.number for k, v in tokens.items()})
+            )
+            raise RuntimeError("not needed here")
+
+    monkeypatch.setattr("mtpdflogo.presentation.main_window.ExportWorker", Worker)
+
+    def run(answer: str) -> None:
+        window._ask_output_conflict = lambda conflicts, can_skip: answer
+        with pytest.raises(RuntimeError):
+            window._start_export(jobs)
+        window._thread.deleteLater()
+        window._thread = None
+
+    run("skip")
+    run("overwrite")
+    window._ask_output_conflict = lambda conflicts, can_skip: "cancel"
+    assert not window._start_export(jobs)
+
+    assert started[0] == ([sources[1]], {"doc1": 2})  # Keeps the number of its queue row.
+    assert started[1][0] == sources
+    assert not window.overwrite_outputs.isChecked()
+
+
+def test_blocked_start_names_the_real_folder_problem(
+    window: MainWindow, tmp_path: Path
+) -> None:
+    folder = tmp_path / "in"
+    (folder / "out").mkdir(parents=True)
+    _pdf(folder / "a.pdf")
+    window._append_overlay(OverlayType.TEXT)
+    window.batch_input_folder.setText(str(folder))
+    window._load_input_folder_files()
+    window.batch_output_folder.setText(str(folder / "out"))
+    window._batch_output_text_changed()
+    assert "อยู่ข้างใน Input Folder" in window.start_batch_action.toolTip()
+    assert "อยู่ข้างใน Input Folder" in window.queue_summary.text()
+
+    window.batch_output_folder.setText(str(tmp_path / "gone"))
+    window._batch_output_text_changed()
+    window.text_input.setText("later edit")  # Must not bring the wrong reason back.
+    assert "หา Output Folder ไม่พบ" in window.start_batch_action.toolTip()
+
+
+def test_files_open_when_preferences_cannot_be_saved(
+    window: MainWindow, tmp_path: Path, monkeypatch
+) -> None:
+    def denied(*_args) -> None:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr("mtpdflogo.presentation.main_window.save_preferences", denied)
+
+    window._use_input_files([_pdf(tmp_path / "a.pdf")])
+
+    assert window.queue_table.rowCount() == 1
+    assert window._document is not None
+    assert not window.preferences_warning.isHidden()
+
+
+def test_preview_shows_which_pages_the_filter_leaves_out(
+    window: MainWindow, tmp_path: Path
+) -> None:
+    def opacity() -> float:
+        return next(
+            item.opacity() for item in window._scene.items()
+            if isinstance(item, DraggablePixmapItem)
+        )
+
+    window._append_overlay(OverlayType.TEXT)
+    window._load_pdf(_pdf(tmp_path / "doc.pdf", 3))
+    full = opacity()
+    assert window.rule_preview_status.text() == "ประทับทุกหน้า"
+
+    window.page_filter_enabled.setChecked(True)
+    window.page_filter_ranges.setText("last")
+    assert "จะไม่ประทับ" in window.rule_preview_status.text()
+    assert opacity() < full / 2
+
+    window._preview_page_index = 2
+    window._refresh_preview()
+    assert window.rule_preview_status.text() == "หน้านี้จะประทับ"
+    assert opacity() == full
+
+
+def test_progress_does_not_refill_the_preview_file_list(
+    window: MainWindow, tmp_path: Path, monkeypatch
+) -> None:
+    sources = _queue(window, tmp_path, 3)
+    assert window.preview_file.count() == 3
+    cleared = []
+    monkeypatch.setattr(window.preview_file, "clear", lambda: cleared.append(True))
+
+    window._update_queue_progress(str(sources[1]), 1, 2)
+    window._update_queue_file(str(sources[1]), "Completed", 100)
+    window._refresh_batch_readiness()
+
+    assert not cleared
+    assert window.queue_table.item(1, 5).text() == "Completed"
+
+
+def test_long_queue_counts_pages_later_and_only_once(
+    window: MainWindow, tmp_path: Path, qtbot
+) -> None:
+    sources = _queue(window, tmp_path, 25)
+    assert window.queue_table.item(0, 2).text() == "1"
+    assert window.queue_table.item(24, 2).text() == "…"
+    qtbot.waitUntil(lambda: window.queue_table.item(24, 2).text() == "1", timeout=10000)
+    assert not window._count_timer.isActive()
+
+    window._populate_queue([(item, tmp_path / "out" / item.name) for item in sources])
+    assert window.queue_table.item(24, 2).text() == "1"
+
+
+def test_preview_redraws_a_replaced_logo(window: MainWindow, tmp_path: Path) -> None:
+    logo = tmp_path / "logo.png"
+    Image.new("RGB", (40, 40), "red").save(logo)
+    window._load_pdf(_blank_pdf(tmp_path / "doc.pdf"))
+    window._append_overlay(OverlayType.IMAGE, str(logo))
+    before = _preview_image(window)
+    Image.new("RGB", (80, 40), "blue").save(logo)
+
+    assert ImageChops.difference(before, _preview_image(window)).getbbox() is not None
+
+
+def test_one_file_export_must_not_replace_another_queued_file(
+    window: MainWindow, tmp_path: Path, monkeypatch
+) -> None:
+    first, second = _pdf(tmp_path / "a.pdf"), _pdf(tmp_path / "a-watermask.pdf")
+    window._append_overlay(OverlayType.TEXT)
+    window.batch_output_folder.setText(str(tmp_path))
+    window._populate_queue([(first, second), (second, tmp_path / "b.pdf")])
+    window.overwrite_outputs.setChecked(True)
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: shown.append(args[2]))
+
+    assert not window._start_export([(first, second)])
+    assert "ทับไฟล์ต้นฉบับ" in shown[0]
+
+
+def test_queue_rows_are_found_after_the_queue_changes(
+    window: MainWindow, tmp_path: Path
+) -> None:
+    sources = _queue(window, tmp_path, 3)
+    assert window._queue_row_for_source(str(sources[2])) == 2
+    window.queue_table.selectRow(0)
+    window._remove_queue_rows()
+    assert window._queue_row_for_source(str(sources[2])) == 1
+    assert window._queue_row_for_source(str(sources[0])) is None
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [("เขียนทับไฟล์เดิม", "overwrite"), ("ทำเฉพาะไฟล์ที่ยังไม่มี", "skip"), ("ยกเลิก", "cancel")],
+)
+def test_output_question_returns_the_button_pressed(
+    window: MainWindow, tmp_path: Path, label: str, expected: str
+) -> None:
+    def press() -> None:
+        box = QApplication.activeModalWidget()
+        next(button for button in box.buttons() if button.text() == label).click()
+
+    QTimer.singleShot(0, press)
+
+    assert _ASK_OUTPUT_CONFLICT(window, (tmp_path / "a.pdf",), can_skip=True) == expected

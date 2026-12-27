@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from mtpdflogo.application.batch import (
     validate_jobs,
 )
 from mtpdflogo.application.physical_preflight import (
+    UNREADABLE_PDF_ERRORS,
+    SizeCache,
     validate_physical_source,
     validate_rule_physical_source,
 )
@@ -30,7 +33,7 @@ from mtpdflogo.infrastructure.pdf.overlay_service import PageTextRule, PdfOverla
 
 # Raise this when the same settings start to draw or select pages differently, so that resume
 # does not keep files made by an older renderer.
-RENDERER_VERSION = 3
+RENDERER_VERSION = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,8 @@ class BatchPreflightResult:
     message: str | None = None
     manifest_path: Path | None = None
     settings_fingerprint: str | None = None
+    # Existing outputs that stop this run; the user may replace them or leave them out.
+    conflicts: tuple[Path, ...] = ()
 
 
 def evaluate_batch_readiness(
@@ -84,6 +89,7 @@ def preflight_batch_export(
     resume_enabled: bool,
     rule_groups: list[RuleGroup] | tuple[RuleGroup, ...] | None = None,
     tokens: dict[Path, TextTokens] | None = None,
+    queued_sources: Iterable[Path] = (),
 ) -> BatchPreflightResult:
     """Validate an export request before the UI starts any worker threads."""
     if not jobs:
@@ -104,7 +110,9 @@ def preflight_batch_export(
             "Logo หาไม่พบ",
             "กรุณาเลือกไฟล์ Logo ใหม่ก่อน Export:\n" + "\n".join(missing_logo_paths[:8]),
         )
-    issues = validate_jobs(BatchJob(source, destination) for source, destination in jobs)
+    issues = validate_jobs(
+        (BatchJob(source, destination) for source, destination in jobs), queued_sources
+    )
     if issues:
         details = "\n".join(f"{issue.source}: {issue.message}" for issue in issues)
         return BatchPreflightResult(False, "Batch Preflight ไม่ผ่าน", details)
@@ -128,14 +136,19 @@ def preflight_batch_export(
             f"ไม่สามารถเขียนไฟล์ทดสอบใน Output Folder ได้:\n{write_error}",
         )
     tokens = tokens or tokens_for_jobs(jobs)
-    try:
-        for source, _ in jobs:
+    sizes: SizeCache = {}
+    for source, _ in jobs:
+        try:
             if rule_groups is not None:
-                validate_rule_physical_source(source, rule_groups, tokens[source])
+                validate_rule_physical_source(source, rule_groups, tokens[source], sizes)
             else:
-                validate_physical_source(source, specs, page_text_rule, tokens[source])
-    except (ValueError, OSError, RuntimeError) as error:
-        return BatchPreflightResult(False, "ตรวจสอบพิกัดมิลลิเมตรไม่ผ่าน", str(error))
+                validate_physical_source(
+                    source, specs, page_text_rule, tokens[source], sizes
+                )
+        except UNREADABLE_PDF_ERRORS:
+            continue  # Export reports this one file as failed and finishes the others.
+        except (ValueError, OSError) as error:
+            return BatchPreflightResult(False, "ตรวจสอบพิกัดมิลลิเมตรไม่ผ่าน", str(error))
     current_settings_fingerprint = settings_fingerprint(
         specs, page_text_rule, rule_groups=rule_groups
     )
@@ -157,6 +170,7 @@ def preflight_batch_export(
             "Output มีอยู่แล้ว",
             "พบ output เดิมและยังไม่ได้เปิดเขียนทับ:\n"
             + "\n".join(output_conflicts[:8]),
+            conflicts=tuple(Path(path) for path in output_conflicts),
         )
     return BatchPreflightResult(
         True,

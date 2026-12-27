@@ -11,10 +11,14 @@ import multiprocessing
 import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ProcessPoolExecutor, wait
-from dataclasses import dataclass
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Empty
 from typing import Any
+
+import fitz
+from PIL import Image
 
 from mtpdflogo.application.batch import (
     SUPPORTED_IMAGE_SUFFIXES,
@@ -24,7 +28,7 @@ from mtpdflogo.application.batch import (
     save_manifest,
 )
 from mtpdflogo.application.export_policy import settings_fingerprint
-from mtpdflogo.application.rule_pipeline import resolve_page_overlays
+from mtpdflogo.application.rule_pipeline import groups_read_text, resolve_page_overlays
 from mtpdflogo.application.text_tokens import (
     TextTokens,
     tokens_for_jobs,
@@ -91,7 +95,7 @@ def process_file_job(
                 document_text="",
                 page_count=1,
             )
-        return processor(
+        report = processor(
             source,
             destination,
             image_specs,
@@ -101,6 +105,9 @@ def process_file_job(
             ),
             tokens=tokens,
         )
+        if rule_groups is not None and groups_read_text(rule_groups, 1, 1):
+            report = replace(report, unreadable_pages=(1,))
+        return report
     options = {
         "page_text_rule": page_text_rule,
         "cancel_check": cancel_event.is_set,
@@ -111,7 +118,28 @@ def process_file_job(
     }
     if rule_groups is not None:
         options["rule_groups"] = rule_groups
-    return processor(source, destination, specs, **options)
+    try:
+        return processor(source, destination, specs, **options)
+    except fitz.mupdf.FzErrorBase as error:
+        # MuPDF's own errors cannot travel back from a worker process.
+        raise RuntimeError(f"ไฟล์ PDF เสียหาย อ่านไม่ได้ ({error})") from None
+
+
+def error_text(error: BaseException) -> str:
+    """Say what the user can do about the failures they meet most often."""
+    if isinstance(error, PermissionError):
+        advice = (
+            "ไฟล์ผลลัพธ์เปิดอยู่ในโปรแกรมอื่น ปิดไฟล์นั้นแล้วกด ลองใหม่เฉพาะรายการที่ล้มเหลว"
+            if error.filename2 is not None  # Only replacing the old output names two files.
+            else "ไม่มีสิทธิ์อ่านหรือเขียนไฟล์ หรือไฟล์ถูกโปรแกรมอื่นใช้อยู่"
+        )
+    elif isinstance(error, Image.DecompressionBombError):
+        advice = "ภาพใหญ่เกินกว่าที่โปรแกรมเปิดได้อย่างปลอดภัย ลดขนาดภาพก่อน"
+    elif isinstance(error, BrokenProcessPool):
+        advice = "ตัวประมวลผลปิดตัวเองขณะทำไฟล์นี้ ไฟล์อาจเสียหายหรือใหญ่เกินไป"
+    else:
+        return str(error)
+    return f"{advice} ({error})"
 
 
 class ExportEngine:
@@ -144,6 +172,7 @@ class ExportEngine:
         self.numbered = uses_running_number(specs, rule_groups)
         self.cancel_event = threading.Event()
         self.process_cancel_event: Any | None = None
+        self._manifest_error: OSError | None = None
 
     def cancel(self) -> None:
         self.cancel_event.set()
@@ -165,9 +194,9 @@ class ExportEngine:
             except OSError as error:
                 failures += 1
                 manifest[key] = {"status": "failed", "error": str(error)}
-                save_manifest(self.manifest_path, manifest)
+                self._save_manifest(manifest)
                 self._emit_file_updated(str(source), "Failed", 0)
-                self._emit_file_failed(str(source), str(error))
+                self._emit_file_failed(str(source), error_text(error))
                 continue
             record = manifest.get(key, {})
             if (
@@ -184,7 +213,12 @@ class ExportEngine:
                 if "total_pages" in record:
                     self._emit_file_stamped(
                         str(source),
-                        StampReport(record["total_pages"], tuple(record["unstamped_pages"])),
+                        StampReport(
+                            record["total_pages"],
+                            tuple(record["unstamped_pages"]),
+                            tuple(record.get("unreadable_pages", ())),
+                            bool(record.get("repaired", False)),
+                        ),
                     )
                 self._emit_file_progress(str(source), 1, 1)
                 self._emit_file_updated(str(source), "Completed", 100)
@@ -205,20 +239,36 @@ class ExportEngine:
             self.process_cancel_event = manager.Event()
             if self.cancel_event.is_set():
                 self.process_cancel_event.set()
-            with ProcessPoolExecutor(max_workers=worker_count, mp_context=context) as pool:
-                completed, failures = self._run_pool(
-                    pending_jobs=pending_jobs,
-                    total=total,
-                    completed=completed,
-                    failures=failures,
-                    manifest=manifest,
-                    progress_queue=progress_queue,
-                    pool=pool,
-                )
+            batches = [(pending_jobs, worker_count)]
+            while batches and not self.cancel_event.is_set():
+                batch, workers = batches.pop(0)
+                with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+                    completed, failures, crashed, unstarted = self._run_pool(
+                        pending_jobs=batch,
+                        total=total,
+                        completed=completed,
+                        failures=failures,
+                        manifest=manifest,
+                        progress_queue=progress_queue,
+                        pool=pool,
+                        retry_crashes=len(batch) > 1,
+                    )
+                # A crash takes down every file being worked on. Run those again one at a
+                # time, so only the file that really causes it fails.
+                batches[:0] = [([job], 1) for job in crashed]
+                if unstarted:
+                    batches.append((unstarted, min(worker_count, len(unstarted))))
             self.process_cancel_event = None
+        if self._manifest_error is not None:
+            self._save_manifest(manifest)  # The program that held the file may be done now.
+        note = (
+            f" | บันทึกสถานะงานไม่ได้ รอบหน้าโปรแกรมอาจจำไฟล์ที่เสร็จแล้วไม่ได้ ({self._manifest_error})"
+            if self._manifest_error is not None
+            else ""
+        )
         if self.cancel_event.is_set():
             return ExportRunResult(
-                f"ยกเลิกแล้ว: สำเร็จ {completed} ไฟล์ | Workers: {worker_count}",
+                f"ยกเลิกแล้ว: สำเร็จ {completed} ไฟล์ | Workers: {worker_count}{note}",
                 completed=completed,
                 failures=failures,
                 worker_count=worker_count,
@@ -226,7 +276,7 @@ class ExportEngine:
                 skipped=skipped,
             )
         return ExportRunResult(
-            f"สำเร็จ {completed} ไฟล์, ล้มเหลว {failures} ไฟล์ | Workers: {worker_count}",
+            f"สำเร็จ {completed} ไฟล์, ล้มเหลว {failures} ไฟล์ | Workers: {worker_count}{note}",
             completed=completed,
             failures=failures,
             worker_count=worker_count,
@@ -243,25 +293,32 @@ class ExportEngine:
         manifest: dict[str, dict[str, str | int]],
         progress_queue: Any,
         pool: ProcessPoolExecutor,
-    ) -> tuple[int, int]:
+        retry_crashes: bool,
+    ) -> tuple[int, int, list[tuple[Path, Path]], list[tuple[Path, Path]]]:
+        """Return the counts, the files to retry after a crash and the files not started."""
+        crashed: list[tuple[Path, Path]] = []
         job_queue = list(pending_jobs)
         futures: dict[Any, tuple[Path, Path]] = {}
 
         def submit_next() -> Any | None:
-            if self.cancel_event.is_set() or not job_queue:
+            if self.cancel_event.is_set() or not job_queue or crashed:
                 return None
-            source, destination = job_queue.pop(0)
-            future = pool.submit(
-                process_file_job,
-                source,
-                destination,
-                self.specs,
-                self.page_text_rule,
-                self.process_cancel_event,
-                progress_queue,
-                self.rule_groups,
-                self.tokens[source],
-            )
+            source, destination = job_queue[0]
+            try:
+                future = pool.submit(
+                    process_file_job,
+                    source,
+                    destination,
+                    self.specs,
+                    self.page_text_rule,
+                    self.process_cancel_event,
+                    progress_queue,
+                    self.rule_groups,
+                    self.tokens[source],
+                )
+            except BrokenProcessPool:
+                return None  # The files in progress report the crash; this one was not touched.
+            job_queue.pop(0)
             futures[future] = (source, destination)
             return future
 
@@ -278,6 +335,13 @@ class ExportEngine:
             self._drain_progress_queue(progress_queue)  # Before the final status, not after.
             for future in done:
                 source, destination = futures[future]
+                if (
+                    retry_crashes
+                    and not future.cancelled()
+                    and isinstance(future.exception(), BrokenProcessPool)
+                ):
+                    crashed.append((source, destination))
+                    continue
                 completed, failures = self._handle_finished_future(
                     future=future,
                     source=source,
@@ -290,7 +354,7 @@ class ExportEngine:
                 next_future = submit_next()
                 if next_future is not None:
                     pending.add(next_future)
-        return completed, failures
+        return completed, failures, crashed, job_queue
 
     def _drain_progress_queue(self, progress_queue: Any) -> None:
         try:
@@ -332,14 +396,14 @@ class ExportEngine:
                 source_mtime_ns = 0
             manifest[key] = {
                 "status": "failed",
-                "error": str(error),
+                "error": error_text(error),
                 "source_size": source_size,
                 "source_mtime_ns": source_mtime_ns,
                 "settings_fingerprint": self.settings_fingerprint,
             }
-            save_manifest(self.manifest_path, manifest)
+            self._save_manifest(manifest)
             self._emit_file_updated(str(source), "Failed", 0)
-            self._emit_file_failed(str(source), str(error))
+            self._emit_file_failed(str(source), error_text(error))
         else:
             completed += 1
             manifest[key] = {
@@ -349,15 +413,26 @@ class ExportEngine:
                 "settings_fingerprint": self.settings_fingerprint,
                 "total_pages": report.total_pages,
                 "unstamped_pages": list(report.unstamped_pages),
+                "unreadable_pages": list(report.unreadable_pages),
+                "repaired": report.repaired,
             }
             if self.numbered:
                 manifest[key]["number"] = self._number(source)
-            save_manifest(self.manifest_path, manifest)
+            self._save_manifest(manifest)
             self._emit_file_stamped(str(source), report)
             self._emit_file_progress(str(source), 1, 1)
             self._emit_file_updated(str(source), "Completed", 100)
         self._emit_progress(int((completed + failures) * 100 / total), source.name)
         return completed, failures
+
+    def _save_manifest(self, manifest: dict[str, dict[str, str | int]]) -> None:
+        """Keep exporting when the status file is locked; the result message says so."""
+        try:
+            save_manifest(self.manifest_path, manifest)
+        except OSError as error:
+            self._manifest_error = error
+        else:
+            self._manifest_error = None
 
     def _number(self, source: Path) -> int | None:
         """The running number printed on this file, or None when none is used."""

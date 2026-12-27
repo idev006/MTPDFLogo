@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import fitz
-from PIL import Image, ImageOps
+from PIL import Image
 
 from mtpdflogo.application.positioning import resolve_overlay_top_left
 from mtpdflogo.application.rule_pipeline import resolve_page_overlays
@@ -16,16 +16,55 @@ from mtpdflogo.infrastructure.pdf.overlay_service import (
     render_physical_layer,
 )
 
+_EXIF_ORIENTATION = 0x0112
+# Raised while reading a damaged PDF; problems with the layers themselves are ValueError/OSError.
+UNREADABLE_PDF_ERRORS = (RuntimeError, fitz.mupdf.FzErrorBase)
+
+
+# (layer, page width, units per mm) -> (width, height); share one between the files of a batch,
+# because measuring a logo decodes the whole picture.
+SizeCache = dict[tuple[PdfOverlaySpec, float, float], tuple[float, float]]
+
+
+def _needs_check(spec: PdfOverlaySpec) -> bool:
+    return (
+        spec.enabled
+        and spec.position_mode is PositionMode.FIXED_MM
+        and (spec.overlay_type is not OverlayType.TEXT or bool(spec.text))
+    )
+
+
+def _open_pdf(source: Path) -> fitz.Document | None:
+    """None when the file cannot be read: export then reports that one file as failed."""
+    try:
+        document = fitz.open(source)
+    except Exception:
+        return None
+    if document.needs_pass:
+        document.close()
+        return None
+    return document
+
+
+def _image_size(source: Path) -> tuple[int, int] | None:
+    """Size as displayed, without decoding the picture; None when it cannot be read."""
+    try:
+        with Image.open(source) as image:
+            turned = image.getexif().get(_EXIF_ORIENTATION, 1) in {5, 6, 7, 8}
+            return (image.height, image.width) if turned else image.size
+    except Exception:
+        return None
+
 
 def validate_physical_source(
     source: Path, specs: list[PdfOverlaySpec], rule: PageTextRule | None,
     tokens: TextTokens | None = None,
+    cache: SizeCache | None = None,
 ) -> None:
-    active = [s for s in specs if s.enabled and s.position_mode is PositionMode.FIXED_MM
-              and (s.overlay_type is not OverlayType.TEXT or s.text)]
+    active = [spec for spec in specs if _needs_check(spec)]
     if not active:
         return
-    cache = {}
+    cache = {} if cache is None else cache
 
     def check(width: float, height: float, units: float, page: int, pages: int) -> None:
         for spec in tokens.fill_specs(active, page, pages) if tokens else active:
@@ -45,7 +84,10 @@ def validate_physical_source(
                 raise ValueError(f"{source.name}, page {page}: {error}") from error
 
     if source.suffix.lower() == ".pdf":
-        with fitz.open(source) as document:
+        document = _open_pdf(source)
+        if document is None:
+            return
+        with document:
             for number, page in enumerate(document, 1):
                 if rule and (
                     not rule.matches_page(number, document.page_count)
@@ -53,19 +95,27 @@ def validate_physical_source(
                 ):
                     continue
                 check(page.rect.width, page.rect.height, 72 / 25.4, number, document.page_count)
-    else:
-        with Image.open(source) as image:
-            image = ImageOps.exif_transpose(image)
-            check(image.width, image.height, 96 / 25.4, 1, 1)
+    elif (size := _image_size(source)) is not None:
+        check(*size, 96 / 25.4, 1, 1)
 
 
 def validate_rule_physical_source(
     source: Path,
     groups: list[RuleGroup] | tuple[RuleGroup, ...],
     tokens: TextTokens | None = None,
+    cache: SizeCache | None = None,
 ) -> None:
     """Validate only physical layers selected by rules on each actual page."""
-    cache: dict[tuple[PdfOverlaySpec, float, float], tuple[float, float]] = {}
+    if not any(
+        _needs_check(spec)
+        for group in groups
+        if group.enabled
+        for branch in group.branches
+        if branch.enabled
+        for spec in branch.overlays
+    ):
+        return
+    cache = {} if cache is None else cache
 
     def check(
         specs: list[PdfOverlaySpec],
@@ -78,11 +128,7 @@ def validate_rule_physical_source(
         if tokens is not None:
             specs = tokens.fill_specs(specs, page_number, page_count)
         for spec in specs:
-            if (
-                not spec.enabled
-                or spec.position_mode is not PositionMode.FIXED_MM
-                or (spec.overlay_type is OverlayType.TEXT and not spec.text)
-            ):
+            if not _needs_check(spec):
                 continue
             key = (spec, width, units)
             if key not in cache:
@@ -106,7 +152,10 @@ def validate_rule_physical_source(
                 raise ValueError(f"{source.name}, page {page_number}: {error}") from error
 
     if source.suffix.lower() == ".pdf":
-        with fitz.open(source) as document:
+        document = _open_pdf(source)
+        if document is None:
+            return
+        with document:
             document_text = None
             if any(
                 group.enabled
@@ -141,6 +190,6 @@ def validate_rule_physical_source(
             document_text="",
             page_count=1,
         )
-        with Image.open(source) as image:
-            image = ImageOps.exif_transpose(image)
-            check(selected, image.width, image.height, 96 / 25.4, 1, 1)
+        size = _image_size(source)
+        if size is not None:
+            check(selected, *size, 96 / 25.4, 1, 1)

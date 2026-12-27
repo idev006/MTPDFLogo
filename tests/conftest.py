@@ -45,6 +45,9 @@ def no_unsaved_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     from mtpdflogo.presentation.main_window import MainWindow
 
     monkeypatch.setattr(MainWindow, "_ask_unsaved", lambda _self: "discard")
+    monkeypatch.setattr(
+        MainWindow, "_ask_output_conflict", lambda _self, _conflicts, can_skip: "cancel"
+    )
 
 
 @pytest.fixture(autouse=True)

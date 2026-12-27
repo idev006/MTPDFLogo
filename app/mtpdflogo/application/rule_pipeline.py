@@ -119,6 +119,29 @@ def evaluate_rule_group(
     return RuleMatch(group.id, None, count, (), last_results)
 
 
+def groups_read_text(
+    groups: list[RuleGroup] | tuple[RuleGroup, ...],
+    page_number: int = 1,
+    page_count: int | None = None,
+) -> bool:
+    """Return True when the text of this page decides which branch is used."""
+    return any(
+        group.enabled
+        and page_in_ranges(page_number, _parsed_ranges(group.page_ranges), page_count)
+        and any(
+            branch.enabled
+            and not branch.is_else
+            and (
+                any(item.enabled and item.keyword for item in branch.conditions)
+                if branch.conditions
+                else bool(group.keyword)
+            )
+            for branch in group.branches
+        )
+        for group in groups
+    )
+
+
 def _evaluate_condition(
     condition: RuleCondition,
     *,
