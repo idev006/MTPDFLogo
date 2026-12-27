@@ -40,8 +40,10 @@ if errorlevel 8 goto build_failed
 robocopy "%PROJECT_DIR%tests" "%STAGE_DIR%\tests" /E /XD __pycache__ .pytest_cache .ruff_cache /XF *.pyc *.pyo >nul
 if errorlevel 8 goto build_failed
 
+copy "%PROJECT_DIR%constraints.txt" "%STAGE_DIR%\constraints.txt" >nul
 copy "%PROJECT_DIR%pyproject.toml" "%STAGE_DIR%\pyproject.toml" >nul
 copy "%PROJECT_DIR%install.bat" "%STAGE_DIR%\install.bat" >nul
+copy "%PROJECT_DIR%install.ps1" "%STAGE_DIR%\install.ps1" >nul
 copy "%PROJECT_DIR%start.bat" "%STAGE_DIR%\start.bat" >nul
 copy "%PROJECT_DIR%start-debug.bat" "%STAGE_DIR%\start-debug.bat" >nul
 copy "%PROJECT_DIR%install.sh" "%STAGE_DIR%\install.sh" >nul

@@ -62,7 +62,7 @@
 - AI เป็นทางเลือกผ่าน OpenRouter ผู้ใช้เลือกโมเดลเองและเลือกโหมดได้ 3 แบบ: `Auto` โปรแกรมอ่านประโยคง่ายเองก่อนและถาม AI เฉพาะที่ไม่เข้าใจ, `Use AI` ถาม AI ทุกครั้ง, `Not use AI` (ค่าเริ่มต้น) ไม่เชื่อมต่อ AI และโปรแกรมต้องใช้งานได้ครบ
 - ผู้ใช้ต้องทดสอบ Search/Regex ได้ 2 ระดับ: ไฟล์ preview ปัจจุบัน และ PDF ทั้งหมดใน Queue โดยรูปภาพถูกข้ามเพราะไม่มี text layer
 - Regex จากผู้ใช้ต้องมี safe-regex guard เบื้องต้น เช่น จำกัดความยาว pattern และ block nested quantifier ที่เสี่ยงค้าง
-- ต้องรองรับ pytest และ zip installer สำหรับ Windows ที่สร้าง `.venv` ด้วย `py -3.12`
+- ต้องรองรับ pytest และ zip installer สำหรับ Windows ที่สร้าง `.venv` ด้วย Python 3.12 ของเครื่อง; ถ้าไม่มี `install.ps1` ต้องดาวน์โหลด Python มาไว้ใน `.python` ของโฟลเดอร์โปรแกรมและตรวจ SHA-256 ก่อนใช้ โดยไม่ต้องใช้สิทธิ์ผู้ดูแล; ไม่ส่ง `.venv` ไปเครื่องอื่น
 - Linux ต้องมี `install.sh` และ `start.sh` สำหรับ source zip โดยใช้ Python 3.12 และ `.venv/bin/python`
 - ต้องมี Windows CI บน GitHub Actions สำหรับ lint, pytest coverage gate, runtime import smoke, build zip และ installer smoke
 - ต้องมี Linux CI สำหรับ headless lint/test/import smoke และ launcher contract อย่างน้อยก่อน claim cross-OS regression safety

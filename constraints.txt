@@ -1,0 +1,7 @@
+# The versions the tests ran with; install.ps1 and install.sh give every computer the same ones.
+Pillow==11.3.0
+PyMuPDF==1.28.0
+PySide6==6.11.1
+PySide6_Addons==6.11.1
+PySide6_Essentials==6.11.1
+shiboken6==6.11.1

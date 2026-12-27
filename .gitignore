@@ -3,6 +3,9 @@
 !.env.example
 /settings/
 .venv/
+.python/
+.python-partial/
+.python-download.zip
 __pycache__/
 *.py[cod]
 .pytest_cache/

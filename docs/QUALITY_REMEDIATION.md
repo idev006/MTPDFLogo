@@ -41,7 +41,8 @@ The resolver supports:
 
 The zip installer contains `install.bat`, `start.bat`, `install.sh`, `start.sh`, source files,
 config, docs, and tests.
-`install.bat` creates `.venv` with `py -3.12` and installs the project into that environment.
+`install.bat` runs `install.ps1`, which downloads Python 3.12 into `.python` when the computer has none,
+creates `.venv` and installs the project into that environment.
 `start-debug.bat` is included for visible startup diagnostics when `start.bat` exits silently.
 The Windows CI workflow runs runtime smoke, lint, pytest coverage gate, source zip build,
 zip-layout verification, and explicit installer smoke with `--no-cov`.

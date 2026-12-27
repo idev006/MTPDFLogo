@@ -27,7 +27,7 @@ printf '%s\n' '[2/3] Updating pip...'
 "$PYTHON_EXE" -m pip install --upgrade pip
 
 printf '%s\n' '[3/3] Installing MTPDFLogo and dependencies...'
-"$PYTHON_EXE" -m pip install "$PROJECT_DIR"
+"$PYTHON_EXE" -m pip install -c "$PROJECT_DIR/constraints.txt" "$PROJECT_DIR"
 
 printf '\n%s\n' 'Installation finished.'
 printf '%s\n' 'Run ./start.sh to open MTPDFLogo.'

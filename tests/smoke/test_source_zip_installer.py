@@ -11,12 +11,14 @@ import pytest
 
 REQUIRED_ZIP_ENTRIES = {
     "MTPDFLogo/install.bat",
+    "MTPDFLogo/install.ps1",
     "MTPDFLogo/start.bat",
     "MTPDFLogo/start-debug.bat",
     "MTPDFLogo/install.sh",
     "MTPDFLogo/start.sh",
     "MTPDFLogo/README_DISTRIBUTION_TH.md",
     "MTPDFLogo/pyproject.toml",
+    "MTPDFLogo/constraints.txt",
     "MTPDFLogo/app/mtpdflogo/__main__.py",
     "MTPDFLogo/app/mtpdflogo/resources/config/app.toml",
     "MTPDFLogo/app/mtpdflogo/resources/assets/fonts/Mali/Mali-Regular.ttf",
@@ -25,6 +27,7 @@ REQUIRED_ZIP_ENTRIES = {
 FORBIDDEN_ZIP_PATTERNS = (
     "/.git/",
     "/.venv/",
+    "/.python/",
     "/build/",
     "/dist/",
     "/.pytest_cache/",
@@ -106,7 +109,7 @@ def installed_source_zip(
         env = os.environ.copy()
         env["MTPDFLOGO_NO_PAUSE"] = "1"
         subprocess.run(
-            ["cmd", "/c", "install.bat"],
+            ["cmd", "/c", str(app_root / "install.bat")],
             cwd=app_root,
             env=env,
             check=True,

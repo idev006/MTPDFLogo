@@ -73,6 +73,7 @@ jobs:
             $names = $archive.Entries | ForEach-Object { $_.FullName }
             $required = @(
               'MTPDFLogo/install.bat',
+              'MTPDFLogo/install.ps1',
               'MTPDFLogo/start.bat',
               'MTPDFLogo/start-debug.bat',
               'MTPDFLogo/install.sh',
