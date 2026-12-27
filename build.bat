@@ -17,7 +17,7 @@ if not exist "%PYTHON_EXE%" (
 )
 
 echo [1/4] Ensuring build/test dependencies...
-"%PYTHON_EXE%" -m pip install -e "%PROJECT_DIR%.[dev]"
+"%PYTHON_EXE%" -m pip install -c "%PROJECT_DIR%constraints.txt" -e "%PROJECT_DIR%.[dev]"
 if errorlevel 1 goto build_failed
 
 echo [2/4] Running tests and lint...
@@ -54,7 +54,8 @@ copy "%PROJECT_DIR%README_DISTRIBUTION_TH.md" "%STAGE_DIR%\README_DISTRIBUTION_T
 echo [4/4] Creating installer zip...
 if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
 if exist "%ZIP_PATH%" del "%ZIP_PATH%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -LiteralPath '%STAGE_DIR%' -DestinationPath '%ZIP_PATH%' -Force"
+rem Compress-Archive writes backslashes in entry names, which other systems cannot unzip.
+"%PYTHON_EXE%" -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2], 'MTPDFLogo')" "%DIST_DIR%\MTPDFLogo-installer" "%PROJECT_DIR%build\installer"
 if errorlevel 1 goto build_failed
 
 echo.

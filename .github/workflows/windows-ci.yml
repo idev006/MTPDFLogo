@@ -42,7 +42,7 @@ jobs:
 
       - name: Install developer dependencies
         shell: cmd
-        run: .venv\Scripts\python.exe -m pip install -e ".[dev]"
+        run: .venv\Scripts\python.exe -m pip install -c constraints.txt -e ".[dev]"
 
       - name: Ruff
         shell: cmd

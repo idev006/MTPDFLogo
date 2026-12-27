@@ -1,12 +1,12 @@
 # MTPDFLogo — แผนที่โค้ด
 
-สำรวจเมื่อ 2026-12-15 ปรับปรุง 2026-12-16 บน branch `codex/compound-rule-conditions` (รวมการแก้ที่ยังไม่ commit)
+ปรับปรุง 2026-12-27 บน branch `codex/compound-rule-conditions`
 
 เอกสารนี้บอกว่า **โค้ดอยู่ตรงไหนและทำงานต่อกันอย่างไร** ส่วนข้อกำหนดว่าโปรแกรมต้องทำอะไร ดูที่ [SSOT.md](SSOT.md)
 
 ## ภาพรวม
 
-โปรแกรม desktop (PySide6) สำหรับวางข้อความและ Logo ลงบน PDF/รูปภาพทีละหลายไฟล์ โค้ดอยู่ใน `app/mtpdflogo/` ประมาณ 7,600 บรรทัด และกว่าครึ่งอยู่ใน `main_window.py` ไฟล์เดียว
+โปรแกรม desktop (PySide6) สำหรับวางข้อความและ Logo ลงบน PDF/รูปภาพทีละหลายไฟล์ โค้ดอยู่ใน `app/mtpdflogo/` ประมาณ 11,500 บรรทัด และเกือบครึ่งอยู่ใน `main_window.py` ไฟล์เดียว
 
 ```mermaid
 flowchart TD
@@ -172,21 +172,21 @@ sequenceDiagram
 
 ## ภายใน `main_window.py`
 
-เลขบรรทัดเป็นค่าประมาณ ให้ค้นจากชื่อเมธอดเป็นหลัก
+เรียงตามลำดับในไฟล์ ให้ค้นจากชื่อเมธอด
 
-| บรรทัด | ส่วน | เมธอดหลัก |
-|---|---|---|
-| 119–305 | widget ย่อย | `RangeSlider`, `Draggable*Item`, `PreviewGraphicsView` |
-| 346–735 | โครงหน้าจอ, คิว | `_build_ui`, `_update_pipeline`, `_build_queue_panel` |
-| 735–1075 | ผลลัพธ์, แท็บไฟล์/ค้นหา/ประมวลผล | `_capture_results`, `_retry_failed_results`, `_build_*_tab` |
-| 1078–1780 | ตัวแก้ Rule Group | `_add_rule_group`, `_rule_controls_changed`, `_activate_rule_branch` |
-| 1783–2070 | Layer, แผง Preview และคุณสมบัติ | `_duplicate_overlay`, `_move_layer`, `_build_properties_panel` |
-| 2073–2350 | ปลายทาง, ตัวกรองหน้า | `_populate_queue`, `_apply_output_folder`, `_page_filter_changed` |
-| 2351–2745 | โหลดไฟล์, ความพร้อม, อัปเดตคิว | `_load_input_folder_files`, `_refresh_batch_readiness`, `_load_source` |
-| 2749–3105 | เพิ่ม Overlay, บันทึก/โหลด Settings | `_append_overlay`, `_load_overlay_settings_file`, `_rule_models` |
-| 3108–3505 | เลือกและแก้คุณสมบัติ | `_select_overlay`, `_property_changed`, `_position_mode_changed` |
-| 3509–3715 | Export | `_start_export`, `_export_finished`, `_cancel_export` |
-| 3719–4039 | ซูม, วาด Preview, ลากวาง, ปิดโปรแกรม | `_draw_preview_overlays`, `_preview_item_dropped`, `closeEvent` |
+| ส่วน | เมธอดหลัก |
+|---|---|
+| widget ย่อย | `RangeSlider`, `Draggable*Item`, `PreviewGraphicsView` |
+| โครงหน้าจอ, คิว | `_build_ui`, `_update_pipeline`, `_build_queue_panel` |
+| ผลลัพธ์, แท็บไฟล์/ค้นหา/ประมวลผล | `_capture_results`, `_retry_failed_results`, `_build_*_tab` |
+| ตัวแก้ Rule Group | `_add_rule_group`, `_rule_controls_changed`, `_activate_rule_branch` |
+| Layer, แผง Preview และคุณสมบัติ | `_duplicate_overlay`, `_move_layer`, `_build_properties_panel` |
+| ปลายทาง, ตัวกรองหน้า | `_populate_queue`, `_apply_output_folder`, `_page_filter_changed` |
+| โหลดไฟล์, ความพร้อม, อัปเดตคิว | `_load_input_folder_files`, `_refresh_batch_readiness`, `_load_source` |
+| เพิ่ม Overlay, บันทึก/โหลด Settings | `_append_overlay`, `_load_overlay_settings_file`, `_rule_models` |
+| เลือกและแก้คุณสมบัติ | `_select_overlay`, `_property_changed`, `_position_mode_changed` |
+| Export | `_start_export`, `_export_finished`, `_cancel_export` |
+| ซูม, วาด Preview, ลากวาง, ปิดโปรแกรม | `_draw_preview_overlays`, `_preview_item_dropped`, `closeEvent` |
 
 ธง `_updating_properties` และ `_updating_rules` กัน signal วนกลับตอนโค้ดเป็นคนตั้งค่าช่องกรอกเอง
 

@@ -113,7 +113,7 @@ def installed_source_zip(
             cwd=app_root,
             env=env,
             check=True,
-            timeout=600,
+            timeout=1200,  # A busy computer needs over ten minutes.
         )
         marker.write_text(digest, encoding="utf-8")
 

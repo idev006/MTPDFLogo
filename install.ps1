@@ -28,8 +28,28 @@ function Test-Python([string]$exe, [string[]]$options = @()) {
     catch { return $false }
 }
 
+function Install-WithPythonManager {
+    # Python Manager can unpack a Python here without changing the others on the computer.
+    if (-not (Get-Command 'pymanager.exe' -ErrorAction SilentlyContinue)) { return $false }
+    Write-Host '      ไม่พบ Python 3.12 ในเครื่อง กำลังดาวน์โหลดด้วย Python Manager...'
+    $partial = Join-Path $root '.python-partial'
+    try {
+        foreach ($folder in $partial, $ownFolder) {
+            if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+        }
+        & pymanager.exe install --yes "--target=$(Join-Path $partial 'tools')" 3.12-64 | Out-Host
+        if ($LASTEXITCODE -ne 0) { return $false }
+        Move-Item -LiteralPath $partial -Destination $ownFolder
+        return Test-Python $ownPython
+    }
+    catch { return $false }
+    finally {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
+    }
+}
+
 function Get-OwnPython {
-    Write-Host "      ไม่พบ Python 3.12 ในเครื่อง กำลังดาวน์โหลด ($packageSize)..."
+    Write-Host "      กำลังดาวน์โหลด Python 3.12 จาก nuget.org ($packageSize)..."
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $package = Join-Path $root '.python-download.zip'
     $partial = Join-Path $root '.python-partial'
@@ -73,8 +93,9 @@ try {
     if (-not (Test-Python $venvPython)) {
         $base = $ownPython
         $options = @()
-        if (Test-Python 'py' @('-3.12')) { $base = 'py'; $options = @('-3.12') }
-        elseif (-not (Test-Python $ownPython)) { Get-OwnPython }
+        # With .exe, because a stray file named just 'py' in PATH would be picked first.
+        if (Test-Python 'py.exe' @('-3.12')) { $base = 'py.exe'; $options = @('-3.12') }
+        elseif (-not (Test-Python $ownPython) -and -not (Install-WithPythonManager)) { Get-OwnPython }
         & $base @options -m venv --clear (Join-Path $root '.venv')
         if ($LASTEXITCODE -ne 0) { throw 'สร้างโฟลเดอร์ .venv ไม่สำเร็จ' }
     }

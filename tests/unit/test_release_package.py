@@ -30,13 +30,15 @@ def test_installer_checks_what_it_downloads_and_ships_complete() -> None:
     build_script = (PROJECT_ROOT / "build.bat").read_text(encoding="utf-8")
     assert "install.ps1" in build_script and "constraints.txt" in build_script
     assert "constraints.txt" in script
+    assert "pymanager.exe install" in script and "Test-Python 'py.exe'" in script
 
 
 def test_build_package_includes_debug_start_script() -> None:
     build_script = (PROJECT_ROOT / "build.bat").read_text(encoding="utf-8")
 
     assert "start-debug.bat" in build_script
-    assert "pip install -e" in build_script
+    assert 'constraints.txt" -e' in build_script
+    assert "make_archive" in build_script  # Entry names need forward slashes.
     assert ".[dev]" in build_script
 
 

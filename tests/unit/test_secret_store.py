@@ -47,10 +47,12 @@ def test_env_file_does_not_depend_on_the_current_folder(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
     (tmp_path / ".env").write_text("OPENROUTER_API_KEY=wrong\n", encoding="utf-8")
     code = "from mtpdflogo.infrastructure import secret_store; print(secret_store.env_path())"
+    # Coverage would follow the child into its folder, where it cannot find our settings.
+    inherited = {name: value for name, value in os.environ.items() if "COV" not in name}
     result = subprocess.run(
         [sys.executable, "-c", code],
         cwd=tmp_path,
-        env=os.environ | {"PYTHONPATH": str(root / "app"), "PYTHONUTF8": "1"},
+        env=inherited | {"PYTHONPATH": str(root / "app"), "PYTHONUTF8": "1"},
         capture_output=True,
         encoding="utf-8",
         check=True,

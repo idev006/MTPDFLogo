@@ -25,11 +25,16 @@ echo [2/3] Building MTPDFLogo.exe...
 if errorlevel 1 goto build_failed
 copy "%PROJECT_DIR%README_DISTRIBUTION_TH.md" "%APP_DIR%\README_DISTRIBUTION_TH.md" >nul
 if errorlevel 1 goto build_failed
+robocopy "%PROJECT_DIR%docs" "%APP_DIR%\docs" USER_MANUAL_TH.md >nul
+if errorlevel 8 goto build_failed
+robocopy "%PROJECT_DIR%docs\images" "%APP_DIR%\docs\images" >nul
+if errorlevel 8 goto build_failed
 
 echo [3/3] Creating zip...
 if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
 if exist "%ZIP_PATH%" del "%ZIP_PATH%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -LiteralPath '%APP_DIR%' -DestinationPath '%ZIP_PATH%' -Force"
+rem Compress-Archive writes backslashes in entry names, which other systems cannot unzip.
+"%PYTHON_EXE%" -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2], 'MTPDFLogo')" "%DIST_DIR%\MTPDFLogo-portable" "%STAGE_DIR%"
 if errorlevel 1 goto build_failed
 
 echo.

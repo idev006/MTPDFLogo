@@ -1,6 +1,6 @@
 # MTPDFLogo — Single Source of Truth
 
-สถานะ: Implemented and QA verified / v0.3.0 Compound Rule Conditions
+สถานะ: v0.4.0 — งานที่ค้างและผลตรวจล่าสุดอยู่ใน [HANDOFF_TH.md](HANDOFF_TH.md)
 
 ## ขอบเขตที่ยืนยันแล้ว
 
@@ -10,7 +10,7 @@
 - GUI ใช้ PySide6
 - ไม่มี database, SQLAlchemy หรือ Alembic
 - ใช้ TOML สำหรับ runtime configuration
-- Font bundle อยู่ที่ `app/assets/fonts/`
+- Font bundle อยู่ที่ `app/mtpdflogo/resources/assets/fonts/`
 - ผู้ใช้เพิ่ม Text, Logo หรือทั้งสองชนิดได้หลายรายการ
 - แต่ละรายการตั้งค่าแยกกันได้อย่างอิสระ
 - ผู้ใช้สร้าง Rule Group ได้หลายกลุ่ม; แต่ละกลุ่มเป็น ordered `if/elif/else` chain และแต่ละ Branch มี Text/Logo Layers ของตนเองจำนวน 0..N รายการ
